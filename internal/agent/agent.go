@@ -87,6 +87,7 @@ type Agent struct {
 
 	mu   sync.Mutex
 	addr net.Addr
+	ctrl *control
 }
 
 // New prepares an agent. It listens nowhere until Run.
@@ -188,6 +189,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.mu.Unlock()
 		a.logf("agent %s: direct SSH on %s", a.name, addr)
 	}
+	if err := a.startControl(); err != nil {
+		a.logf("agent %s: %v; `tailpaw agent pair` and friends will not work", a.name, err)
+	}
 	<-ctx.Done()
 	a.Close()
 	return nil
@@ -195,6 +199,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 // Close stops everything the agent serves and waits for its tasks to end.
 func (a *Agent) Close() {
+	a.stopControl()
 	a.ssh.Close()   //nolint:errcheck // closing a closed server reports nothing useful
 	a.tasks.Close() //nolint:errcheck
 	a.audit.Close() //nolint:errcheck
@@ -384,3 +389,6 @@ func lanIPs() []string {
 	sort.Strings(out)
 	return out
 }
+
+// ClientCount is how many clients are enrolled.
+func (a *Agent) ClientCount() int { return a.clients.Count() }

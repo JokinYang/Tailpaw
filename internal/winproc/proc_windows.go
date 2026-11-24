@@ -44,10 +44,28 @@ type proc struct {
 	procHandle windows.Handle
 	job        windows.Handle
 	inJob      bool
-	in         *os.File // the caller's end of the child's stdin, if any
-	out        *os.File // the child's stdout
-	errS       *os.File // the child's stderr
-	console    *conPTY  // set for a console child; in, out and errS are then nil
+	// mu guards procHandle, job, inJob and console, which Close takes
+	// away while other methods may still be reading them.
+	mu      sync.Mutex
+	in      *os.File // the caller's end of the child's stdin, if any
+	out     *os.File // the child's stdout
+	errS    *os.File // the child's stderr
+	console *conPTY  // set for a console child; in, out and errS are then nil
+}
+
+// handles returns the process and job handles, zero once the process has
+// been closed.
+func (p *proc) handles() (procHandle, job windows.Handle, inJob bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.procHandle, p.job, p.inJob
+}
+
+// conpty returns the pseudoconsole: nil for a pipe child, and once closed.
+func (p *proc) conpty() *conPTY {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.console
 }
 
 // The accessors return a nil interface, not an interface holding a nil
@@ -77,24 +95,27 @@ func (p *proc) stderr() io.ReadCloser {
 }
 
 func (p *proc) consoleIn() io.WriteCloser {
-	if p.console == nil {
+	c := p.conpty()
+	if c == nil {
 		return nil
 	}
-	return p.console.inWrite
+	return c.inWrite
 }
 
 func (p *proc) consoleOut() io.ReadCloser {
-	if p.console == nil {
+	c := p.conpty()
+	if c == nil {
 		return nil
 	}
-	return p.console.outRead
+	return c.outRead
 }
 
 func (p *proc) resize(cols, rows int) error {
-	if p.console == nil {
+	c := p.conpty()
+	if c == nil {
 		return ErrUnsupported
 	}
-	return p.console.Resize(cols, rows)
+	return c.Resize(cols, rows)
 }
 
 func (p *proc) wholeTree() bool { return p.inJob }
@@ -247,39 +268,52 @@ func (p *proc) createJob() error {
 }
 
 func (p *proc) wait() (int, error) {
-	if _, err := windows.WaitForSingleObject(p.procHandle, windows.INFINITE); err != nil {
+	h, _, _ := p.handles()
+	if h == 0 {
+		return 0, ErrClosed
+	}
+	if _, err := windows.WaitForSingleObject(h, windows.INFINITE); err != nil {
 		return 0, fmt.Errorf("winproc: waiting for process: %w", err)
 	}
 	var code uint32
-	if err := windows.GetExitCodeProcess(p.procHandle, &code); err != nil {
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
 		return 0, fmt.Errorf("winproc: exit code: %w", err)
 	}
 	return int(code), nil
 }
 
 func (p *proc) kill() error {
-	if p.inJob {
-		return windows.TerminateJobObject(p.job, 1)
+	h, job, inJob := p.handles()
+	if h == 0 {
+		return ErrClosed
 	}
-	return windows.TerminateProcess(p.procHandle, 1)
+	if inJob {
+		return windows.TerminateJobObject(job, 1)
+	}
+	return windows.TerminateProcess(h, 1)
 }
 
 func (p *proc) close() error {
+	// Take the handles away under the lock, so that a method called
+	// concurrently, a Resize or a Kill, sees them gone rather than using
+	// a closed handle, which Windows may have handed to something else.
+	p.mu.Lock()
+	console, job, h := p.console, p.job, p.procHandle
+	p.console, p.job, p.procHandle = nil, 0, 0
+	p.mu.Unlock()
+
 	// Closing the pseudoconsole lets conhost release the output pipe, so a
 	// reader of ConsoleOut sees EOF.
-	if p.console != nil {
-		p.console.Close()
-		p.console = nil
+	if console != nil {
+		console.Close()
 	}
 	// Closing the job ends whatever the tree left behind, such as a service
 	// the command started and then exited from.
-	if p.job != 0 {
-		windows.CloseHandle(p.job)
-		p.job = 0
+	if job != 0 {
+		windows.CloseHandle(job)
 	}
-	if p.procHandle != 0 {
-		windows.CloseHandle(p.procHandle)
-		p.procHandle = 0
+	if h != 0 {
+		windows.CloseHandle(h)
 	}
 	for _, f := range []*os.File{p.in, p.out, p.errS} {
 		if f != nil {

@@ -363,8 +363,8 @@ func TestExecRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var combined bytes.Buffer
-	sess.Stdout, sess.Stderr = &combined, &combined
+	combined := &outputBuffer{}
+	sess.Stdout, sess.Stderr = combined, combined
 	if err := sess.Shell(); err != nil {
 		t.Fatalf("Shell: %v", err)
 	}
@@ -461,8 +461,8 @@ func TestPairingCodeBuysARestrictedSession(t *testing.T) {
 
 	// A command is declined with the reason.
 	sess, _ := c.NewSession()
-	var combined bytes.Buffer
-	sess.Stdout, sess.Stderr = &combined, &combined
+	combined := &outputBuffer{}
+	sess.Stdout, sess.Stderr = combined, combined
 	if err := sess.Start("echo hi"); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

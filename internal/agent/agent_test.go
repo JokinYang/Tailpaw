@@ -271,15 +271,13 @@ func TestTruncatedInlineOutputAndPagedLongOutput(t *testing.T) {
 	conn, closeConn := dial(t, a, ssh.PublicKeys(enroll(t, a, "laptop")), "alice")
 	defer closeConn()
 
-	res := rpc[protocol.TaskStartRequest, protocol.TaskStartResult](t, conn, protocol.MethodTaskStart, protocol.TaskStartRequest{
-		Shell: "pwsh", Command: "[Console]::Out.Write('x' * 5000); [Console]::Out.Write('y' * 50)",
-		WaitS: 10, InlineBytes: 1000,
-	})
-	if runtime.GOOS != "windows" {
-		res = rpc[protocol.TaskStartRequest, protocol.TaskStartResult](t, conn, protocol.MethodTaskStart, protocol.TaskStartRequest{
-			Command: `head -c 5000 /dev/zero | tr '\0' x; printf 'y%.0s' $(seq 50)`, WaitS: 10, InlineBytes: 1000,
-		})
+	req := protocol.TaskStartRequest{
+		Command: `head -c 5000 /dev/zero | tr '\0' x; printf 'y%.0s' $(seq 50)`, WaitS: 10, InlineBytes: 1000,
 	}
+	if runtime.GOOS == "windows" {
+		req.Shell, req.Command = "pwsh", "[Console]::Out.Write('x' * 5000); [Console]::Out.Write('y' * 50)"
+	}
+	res := rpc[protocol.TaskStartRequest, protocol.TaskStartResult](t, conn, protocol.MethodTaskStart, req)
 	if res.Output == nil || !res.Output.Stdout.Truncated || res.Output.Stdout.Total != 5050 || len(res.Output.Stdout.Data) != 1000 {
 		t.Fatalf("truncated inline output = %+v", res.Output)
 	}

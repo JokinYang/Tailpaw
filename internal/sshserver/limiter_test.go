@@ -1,6 +1,8 @@
 package sshserver
 
 import (
+	"bytes"
+	"sync"
 	"testing"
 	"time"
 )
@@ -67,4 +69,23 @@ func TestTruncateKeepsCharactersWhole(t *testing.T) {
 			t.Errorf("truncate(%q, %d) = %q, want %q", tc.in, tc.n, got, tc.want)
 		}
 	}
+}
+
+// outputBuffer collects output that arrives on two streams at once: the
+// client library copies stdout and stderr in separate goroutines.
+type outputBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *outputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *outputBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

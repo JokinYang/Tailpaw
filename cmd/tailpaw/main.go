@@ -1,18 +1,28 @@
 // Command tailpaw is Tailpaw's single binary: `tailpaw agent …` runs on the
-// remote device, everything else runs on the AI agent's host.
+// remote device, everything else runs where the AI agent is.
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 
-	"tailpaw/internal/tunnel"
+	"tailpaw/internal/cli"
 )
 
-// Kept as a value so the linker retains the tunnel package in size
-// measurements of the M0 scaffold.
-var _ = tunnel.SynthesizeAddr
+// version is set at build time with -ldflags "-X main.version=…".
+var version = "dev"
 
 func main() {
-	fmt.Fprintln(os.Stdout, "tailpaw", tunnel.Version)
+	err := cli.Execute(context.Background(), cli.Options{
+		Version: version,
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+	}, os.Args[1:])
+	if err != nil && err.Error() != "" {
+		fmt.Fprintf(os.Stderr, "tailpaw: %v\n", err)
+	}
+	if err != nil {
+		os.Exit(1)
+	}
 }

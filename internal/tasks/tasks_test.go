@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -261,27 +262,46 @@ func TestWaitOutputLongPolls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	c, err := task.WaitOutput(ctx, Stdout, 0)
-	if err != nil || norm(c.Data) != "a" || c.EOF {
-		t.Fatalf("first wait = %+v, %v", c, err)
+	// "a" may arrive in pieces; collect until the whole line is there.
+	var got []byte
+	off := int64(0)
+	for norm(got) != "a" {
+		c, err := task.WaitOutput(ctx, Stdout, off)
+		if err != nil || c.EOF {
+			t.Fatalf("waiting for the first line: %+v, %v (got %q)", c, err, got)
+		}
+		got = append(got, c.Data...)
+		off = c.Next
 	}
 	// Nothing arrives for a while: the wait ends with the context.
 	short, cancelShort := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancelShort()
-	c, err = task.WaitOutput(short, Stdout, c.Next)
+	c, err := task.WaitOutput(short, Stdout, off)
 	if !errors.Is(err, context.DeadlineExceeded) || len(c.Data) != 0 || c.Next <= 0 {
 		t.Fatalf("idle wait = %+v, %v; want an empty chunk and the deadline error", c, err)
 	}
-	c, err = task.WaitOutput(ctx, Stdout, c.Next)
-	if err != nil || norm(c.Data) != "b" {
-		t.Fatalf("second wait = %+v, %v", c, err)
+	// "b" and its line ending may arrive in separate pieces; what matters
+	// is that the rest arrives, and that waiting after the end returns at
+	// once with EOF.
+	off, rest := c.Next, []byte{}
+	for {
+		c, err = task.WaitOutput(ctx, Stdout, off)
+		if err != nil || c.Start != off {
+			t.Fatalf("waiting for the rest: %+v, %v", c, err)
+		}
+		rest = append(rest, c.Data...)
+		off = c.Next
+		if c.EOF {
+			break
+		}
 	}
-	finished(t, task)
-	// Once the stream has ended, waiting returns at once with EOF.
-	c, err = task.WaitOutput(ctx, Stdout, c.Next)
-	if err != nil || !c.EOF || len(c.Data) != 0 {
+	if norm(rest) != "b" {
+		t.Fatalf("the rest of the output = %q, want %q", rest, "b")
+	}
+	if c, err := task.WaitOutput(ctx, Stdout, off); err != nil || !c.EOF || len(c.Data) != 0 {
 		t.Fatalf("wait after the end = %+v, %v", c, err)
 	}
+	finished(t, task)
 	// A stream the task does not have is simply at its end.
 	if c, err := task.WaitOutput(ctx, TTY, 5); err != nil || !c.EOF || c.Next != 5 {
 		t.Errorf("waiting on a missing stream = %+v, %v", c, err)
@@ -392,13 +412,16 @@ func TestQueuedTaskThatCannotStart(t *testing.T) {
 
 func TestRetention(t *testing.T) {
 	r := newRegistry(t, t.TempDir(), Limits{SpillBytes: -1, KeepFinished: 3, KeepFor: time.Hour})
+	var clockMu sync.Mutex
 	now := time.Date(2026, 11, 25, 1, 0, 0, 0, time.UTC)
-	r.now = func() time.Time { return now }
+	setNow := func(t time.Time) { clockMu.Lock(); now = t; clockMu.Unlock() }
+	// Tasks read the clock from their own goroutines, hence the lock.
+	r.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }
 	var ids []ID
 	for range 5 {
 		info := finished(t, start(t, r, cmdSpec("echo done", "echo done")))
 		ids = append(ids, info.ID)
-		now = now.Add(time.Second)
+		setNow(now.Add(time.Second))
 	}
 	list := r.List()
 	if len(list) != 3 {
@@ -410,7 +433,7 @@ func TestRetention(t *testing.T) {
 		}
 	}
 	// Old tasks go by age as well.
-	now = now.Add(2 * time.Hour)
+	setNow(now.Add(2 * time.Hour))
 	if list := r.List(); len(list) != 0 {
 		t.Errorf("after the retention period List holds %d tasks, want 0", len(list))
 	}

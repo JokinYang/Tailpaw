@@ -18,6 +18,10 @@ import (
 // ErrUnsupported is returned for options the platform cannot honor.
 var ErrUnsupported = errors.New("winproc: unsupported on this platform")
 
+// ErrClosed is returned by the methods of a process once it has been
+// closed.
+var ErrClosed = errors.New("winproc: process closed")
+
 // Options describe a child process.
 type Options struct {
 	// Args is the command line, argv style: Args[0] is the program.

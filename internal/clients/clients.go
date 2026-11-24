@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,7 +158,7 @@ func (s *Store) Add(key ssh.PublicKey, name, via string) (Client, error) {
 		Via:         via,
 	}
 	if c.Name == "" {
-		c.Name = "client-" + shortFingerprint(c.Fingerprint)
+		c.Name = "client-" + keyTag(key)
 	}
 	if err := ValidName(c.Name); err != nil {
 		return Client{}, err
@@ -311,6 +312,10 @@ func (s *Store) PairingStatus() PairingStatus {
 	return st
 }
 
-func shortFingerprint(fp string) string {
-	return strings.ToLower(strings.TrimPrefix(fp, "SHA256:"))[:8]
+// keyTag is a short, name-safe tag for a public key: the first eight hex
+// digits of its hash. The fingerprint itself cannot serve, as base64 brings
+// "+" and "/" that names may not contain.
+func keyTag(key ssh.PublicKey) string {
+	sum := sha256.Sum256(key.Marshal())
+	return hex.EncodeToString(sum[:])[:8]
 }
