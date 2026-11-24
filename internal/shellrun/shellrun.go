@@ -68,15 +68,24 @@ func Available() []Info { return available() }
 // Start runs spec and returns the running process. Read its output while it
 // runs; see winproc.Process for the order of Wait, Kill and Close.
 func Start(spec Spec) (*winproc.Process, error) {
+	opts, err := Prepare(spec)
+	if err != nil {
+		return nil, err
+	}
+	return winproc.Start(opts)
+}
+
+// Prepare turns spec into the options that start its process, without
+// starting it. Start is Prepare followed by winproc.Start. A caller that
+// needs to change how the process is attached, to put it on a terminal
+// for instance, edits the options in between.
+func Prepare(spec Spec) (winproc.Options, error) {
 	sh := spec.Shell
 	if sh == "" {
 		sh = Default()
 	}
-	for _, kv := range spec.Env {
-		key, _, ok := cutEnv(kv)
-		if !ok || !envKey.MatchString(key) {
-			return nil, fmt.Errorf("shellrun: invalid environment entry %q", kv)
-		}
+	if err := ValidateEnv(spec.Env); err != nil {
+		return winproc.Options{}, err
 	}
 	opts := winproc.Options{
 		Env:   append(os.Environ(), spec.Env...),
@@ -84,9 +93,23 @@ func Start(spec Spec) (*winproc.Process, error) {
 		Stdin: spec.Stdin,
 	}
 	if err := prepare(sh, spec, &opts); err != nil {
-		return nil, err
+		return winproc.Options{}, err
 	}
-	return winproc.Start(opts)
+	return opts, nil
+}
+
+// ValidateEnv rejects environment lines that could not be passed to a
+// process: a key is letters, digits and underscores, and starts with a
+// letter or an underscore. That rules out the hidden "=C:=…" entries of
+// Windows environment blocks among other oddities.
+func ValidateEnv(env []string) error {
+	for _, kv := range env {
+		key, _, ok := cutEnv(kv)
+		if !ok || !envKey.MatchString(key) {
+			return fmt.Errorf("shellrun: invalid environment entry %q", kv)
+		}
+	}
+	return nil
 }
 
 func cutEnv(kv string) (key, value string, ok bool) {

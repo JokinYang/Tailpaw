@@ -111,9 +111,14 @@ func New(opts Options) (*Server, error) {
 	}
 	s := &Server{opts: opts, limiter: newLimiter(5, time.Minute, 5*time.Minute)}
 
-	subsystems := map[string]gliderssh.SubsystemHandler{"sftp": s.handleSFTP}
+	// Every subsystem goes through serveSubsystem, including unknown
+	// names, which the library would otherwise refuse without a word.
+	subsystems := map[string]gliderssh.SubsystemHandler{
+		"sftp":    func(sess gliderssh.Session) { s.serveSubsystem(sess, "sftp") },
+		"default": func(sess gliderssh.Session) { s.serveSubsystem(sess, sess.Subsystem()) },
+	}
 	if opts.Tailpaw != nil {
-		subsystems[TailpawSubsystem] = opts.Tailpaw
+		subsystems[TailpawSubsystem] = func(sess gliderssh.Session) { s.serveSubsystem(sess, TailpawSubsystem) }
 	}
 	s.gl = &gliderssh.Server{
 		Version:                    opts.Version,
@@ -121,7 +126,6 @@ func New(opts Options) (*Server, error) {
 		PublicKeyHandler:           s.publicKeyAuth,
 		KeyboardInteractiveHandler: s.keyboardInteractiveAuth,
 		PtyCallback:                func(gliderssh.Context, gliderssh.Pty) bool { return false }, // until terminals land
-		SessionRequestCallback:     s.sessionRequestAllowed,
 		ConnCallback:               s.connStarted,
 		ConnectionFailedCallback:   s.connFailed,
 		HandshakeTimeout:           opts.HandshakeTimeout,

@@ -34,19 +34,47 @@ const maxCommandBytes = 8 << 10
 // for it forever.
 const drainGrace = 2 * time.Second
 
+// handleSession serves one session channel that runs a command.
+//
+// A session that is not allowed is accepted and then ends with a message on
+// stderr and a failing exit status, which every client understands; a
+// request refused without a word leaves some client libraries waiting.
 func (s *Server) handleSession(sess gliderssh.Session) {
 	lvl, client := s.resolve(sess.Context())
 	switch {
-	case lvl == authNone:
-		// The request policy already refuses these; this is a safeguard.
-		s.finish(sess, audit.Event{Outcome: "denied", Detail: "session without authentication"}, "tailpaw: not authorized", 1)
-	case sess.Subsystem() != "":
-		s.handleSubsystem(sess, client)
 	case sess.RawCommand() == "":
-		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: "shell: interactive shells are not available yet"}))
-		s.finish(sess, audit.Event{}, "tailpaw: interactive shells are not available yet; run a command instead", 1)
+		s.refuse(sess, client, "interactive shells are not available yet; run a command instead")
+	case lvl != authFull:
+		s.refuse(sess, client, "this connection was authenticated with a pairing code and may only enroll a key, through the tailpaw subsystem")
 	default:
 		s.runCommand(sess, client)
+	}
+}
+
+// serveSubsystem serves the named subsystem on a session channel. It is
+// registered for "sftp", for "tailpaw" and as the fallback for every other
+// name, so that an unknown subsystem is told so instead of having its
+// request refused without an explanation.
+func (s *Server) serveSubsystem(sess gliderssh.Session, name string) {
+	lvl, client := s.resolve(sess.Context())
+	switch name {
+	case "sftp":
+		if lvl != authFull {
+			s.refuse(sess, client, "SFTP requires an enrolled key")
+			return
+		}
+		s.handleSFTP(sess, client)
+	case TailpawSubsystem:
+		// A restricted session exists to reach this: enrolling a key is
+		// the one thing a pairing code is good for.
+		if s.opts.Tailpaw == nil {
+			s.refuse(sess, client, "the tailpaw subsystem is not available")
+			return
+		}
+		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "subsystem tailpaw"}))
+		s.opts.Tailpaw(sess) // it sends its own exit status
+	default:
+		s.refuse(sess, client, "unknown subsystem "+truncate(name, 64))
 	}
 }
 
@@ -59,6 +87,13 @@ func (s *Server) sessionEvent(sess gliderssh.Session, client string, ev audit.Ev
 	return ev
 }
 
+// refuse records why a session is not allowed and ends it with the reason
+// on stderr and a failing exit status.
+func (s *Server) refuse(sess gliderssh.Session, client, reason string) {
+	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: reason}))
+	s.finish(sess, audit.Event{}, "tailpaw: "+reason, 1)
+}
+
 // finish ends a session with a message on stderr and an exit status.
 func (s *Server) finish(sess gliderssh.Session, ev audit.Event, msg string, code int) {
 	if ev.Type != "" {
@@ -69,29 +104,10 @@ func (s *Server) finish(sess gliderssh.Session, ev audit.Event, msg string, code
 	sess.Exit(code)                           //nolint:errcheck
 }
 
-func (s *Server) handleSubsystem(sess gliderssh.Session, client string) {
-	switch name := sess.Subsystem(); name {
-	case "sftp":
-		s.handleSFTP(sess)
-	case TailpawSubsystem:
-		if s.opts.Tailpaw == nil {
-			s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: "subsystem tailpaw: not available"}))
-			s.finish(sess, audit.Event{}, "tailpaw: the tailpaw subsystem is not available", 1)
-			return
-		}
-		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "subsystem tailpaw"}))
-		s.opts.Tailpaw(sess) // it sends its own exit status
-	default:
-		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: "subsystem " + truncate(name, 64)}))
-		s.finish(sess, audit.Event{}, "tailpaw: unknown subsystem "+truncate(name, 64), 1)
-	}
-}
-
 // handleSFTP serves the filesystem the session's user can already reach
 // with a command. Relative paths resolve against the home directory, as
 // they do with OpenSSH's sftp-server.
-func (s *Server) handleSFTP(sess gliderssh.Session) {
-	_, client := s.resolve(sess.Context())
+func (s *Server) handleSFTP(sess gliderssh.Session, client string) {
 	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "subsystem sftp"}))
 	start := time.Now()
 	var opts []sftp.ServerOption
@@ -124,6 +140,7 @@ func (s *Server) handleSFTP(sess gliderssh.Session) {
 	sess.Exit(code) //nolint:errcheck
 	srv.Close()
 	ev.DurationMS = time.Since(start).Milliseconds()
+	ev.ExitCode = &code
 	s.log(s.sessionEvent(sess, client, ev))
 }
 

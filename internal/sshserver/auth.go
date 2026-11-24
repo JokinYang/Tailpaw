@@ -213,27 +213,6 @@ func (s *Server) resolve(ctx gliderssh.Context) (authLevel, string) {
 	return authFull, c.Name
 }
 
-// sessionRequestAllowed decides, per request, whether the connection may
-// have it. It runs before the request is accepted, so a refusal reaches the
-// client as a failed request.
-func (s *Server) sessionRequestAllowed(sess gliderssh.Session, requestType string) bool {
-	lvl, client := s.resolve(sess.Context())
-	allowed := false
-	switch requestType {
-	case "exec", "shell":
-		allowed = lvl == authFull
-	case "subsystem":
-		// A restricted session exists to enroll a key, nothing else.
-		allowed = lvl == authFull || (lvl == authRestricted && sess.Subsystem() == TailpawSubsystem)
-	}
-	if !allowed {
-		s.log(audit.Event{Type: "session", Outcome: "denied", Origin: originOf(sess.Context()).String(),
-			Remote: sess.RemoteAddr().String(), User: sess.User(), Client: client,
-			Detail: requestType + " " + truncate(sess.RawCommand()+sess.Subsystem(), 256)})
-	}
-	return allowed
-}
-
 // truncate shortens s to at most n bytes without cutting a character.
 func truncate(s string, n int) string {
 	if len(s) <= n {

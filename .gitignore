@@ -17,3 +17,6 @@ devices.json
 /.vscode/
 .DS_Store
 Thumbs.db
+
+# Git worktrees used by parallel agents
+/.claude/
