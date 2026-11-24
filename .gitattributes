@@ -1,0 +1,15 @@
+# Keep text files with LF line endings in the repository and the working
+# tree on every platform, so Go sources, scripts and tests behave the same
+# in CI and on contributors' machines.
+* text=auto eol=lf
+
+# Windows-only scripts need CRLF to run under cmd.exe and PowerShell 5.1.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Go never needs to be told these are binary, but mark them so nobody's
+# diff tool tries.
+*.exe binary
+*.png binary
+*.ico binary
