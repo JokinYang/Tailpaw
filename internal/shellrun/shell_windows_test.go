@@ -45,9 +45,11 @@ func TestPowerShellExitCodeFollowsLastStatement(t *testing.T) {
 		{"explicit exit", "exit 7", 7},
 		{"successful cmdlet", "Write-Output ok", 0},
 		{"native program's code", "cmd.exe /c exit 3", 3},
-		{"failing native program", "cmd.exe /c exit 5 > `$null", 5},
+		// "> $null" with no backtick: a backtick would escape the dollar
+		// sign and make PowerShell write a file named "$null".
+		{"failing native program", "cmd.exe /c exit 5 > $null", 5},
 		{"failing cmdlet", "Get-Item (Join-Path $env:TEMP 'tailpaw-no-such-file')", 1},
-		{"failure earlier, success last", "cmd.exe /c exit 9 2>`$null; Write-Output fine", 0},
+		{"failure earlier, success last", "cmd.exe /c exit 9 2>$null; Write-Output fine", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, code := run(t, Spec{Shell: PowerShell, Script: tc.script})
