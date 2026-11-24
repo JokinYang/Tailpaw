@@ -43,9 +43,9 @@ type Options struct {
 	// console programs started by a parent that has no console, such as an
 	// agent launched at login: without it every child flashes a window.
 	NoWindow bool
-	// Console attaches the child to a pseudoconsole instead of pipes, for
-	// programs that need a terminal. Stdin, Stdout and Stderr are then nil;
-	// use ConsoleIn and ConsoleOut.
+	// Console attaches the child to a pseudoconsole, a pseudo-terminal on
+	// Unix, instead of pipes, for programs that need a terminal. Stdin,
+	// Stdout and Stderr are then nil; use ConsoleIn and ConsoleOut.
 	Console *ConsoleOptions
 }
 
@@ -93,7 +93,11 @@ func (p *Process) Stdin() io.WriteCloser { return p.impl.stdin() }
 func (p *Process) Stdout() io.ReadCloser { return p.impl.stdout() }
 func (p *Process) Stderr() io.ReadCloser { return p.impl.stderr() }
 
-// ConsoleIn and ConsoleOut are the pseudoconsole's streams, or nil for a pipe child.
+// ConsoleIn and ConsoleOut are the pseudoconsole's streams, or nil for a pipe
+// child and once the process has been closed. Both are *os.File. A reader of
+// ConsoleOut can bound its reads with deadlines on Unix, where the end of the
+// output is an error rather than EOF, the hangup of the terminal. On Windows
+// these pipes support no deadlines.
 func (p *Process) ConsoleIn() io.WriteCloser { return p.impl.consoleIn() }
 func (p *Process) ConsoleOut() io.ReadCloser { return p.impl.consoleOut() }
 
