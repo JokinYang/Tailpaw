@@ -1,0 +1,232 @@
+package sshserver
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/pkg/sftp"
+	gliderssh "github.com/tailscale/gliderssh"
+
+	"tailpaw/internal/audit"
+	"tailpaw/internal/shellrun"
+)
+
+// Exit codes the server reports on its own account, as OpenSSH does.
+const (
+	exitSpawnError = 127 // the command could not be started
+	exitTooLong    = 126 // the command is longer than the server will run
+)
+
+// maxCommandBytes caps the command line of an ordinary SSH session. The
+// limit is what a Windows process command line can carry once PowerShell
+// has encoded the script.
+const maxCommandBytes = 8 << 10
+
+// drainGrace is how long output is still collected after the command has
+// exited. A process the command started can escape the kill by moving to
+// its own session while holding the streams, and the session must not wait
+// for it forever.
+const drainGrace = 2 * time.Second
+
+func (s *Server) handleSession(sess gliderssh.Session) {
+	lvl, client := s.resolve(sess.Context())
+	switch {
+	case lvl == authNone:
+		// The request policy already refuses these; this is a safeguard.
+		s.finish(sess, audit.Event{Outcome: "denied", Detail: "session without authentication"}, "tailpaw: not authorized", 1)
+	case sess.Subsystem() != "":
+		s.handleSubsystem(sess, client)
+	case sess.RawCommand() == "":
+		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: "shell: interactive shells are not available yet"}))
+		s.finish(sess, audit.Event{}, "tailpaw: interactive shells are not available yet; run a command instead", 1)
+	default:
+		s.runCommand(sess, client)
+	}
+}
+
+// sessionEvent returns an audit event describing the session, to be
+// completed by the caller.
+func (s *Server) sessionEvent(sess gliderssh.Session, client string, ev audit.Event) audit.Event {
+	src := sourceOf(sess.Context())
+	ev.Type = "session"
+	ev.Origin, ev.Remote, ev.User, ev.Client = src.Origin.String(), src.Remote, sess.User(), client
+	return ev
+}
+
+// finish ends a session with a message on stderr and an exit status.
+func (s *Server) finish(sess gliderssh.Session, ev audit.Event, msg string, code int) {
+	if ev.Type != "" {
+		s.log(s.sessionEvent(sess, "", ev))
+	}
+	io.WriteString(sess.Stderr(), msg+"\r\n") //nolint:errcheck // nothing can be done about a closed channel
+	sess.CloseWrite()                         //nolint:errcheck
+	sess.Exit(code)                           //nolint:errcheck
+}
+
+func (s *Server) handleSubsystem(sess gliderssh.Session, client string) {
+	switch name := sess.Subsystem(); name {
+	case "sftp":
+		s.handleSFTP(sess)
+	case TailpawSubsystem:
+		if s.opts.Tailpaw == nil {
+			s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: "subsystem tailpaw: not available"}))
+			s.finish(sess, audit.Event{}, "tailpaw: the tailpaw subsystem is not available", 1)
+			return
+		}
+		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "subsystem tailpaw"}))
+		s.opts.Tailpaw(sess) // it sends its own exit status
+	default:
+		s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: "subsystem " + truncate(name, 64)}))
+		s.finish(sess, audit.Event{}, "tailpaw: unknown subsystem "+truncate(name, 64), 1)
+	}
+}
+
+// handleSFTP serves the filesystem the session's user can already reach
+// with a command. Relative paths resolve against the home directory, as
+// they do with OpenSSH's sftp-server.
+func (s *Server) handleSFTP(sess gliderssh.Session) {
+	_, client := s.resolve(sess.Context())
+	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "subsystem sftp"}))
+	start := time.Now()
+	var opts []sftp.ServerOption
+	if home, err := os.UserHomeDir(); err == nil {
+		opts = append(opts, sftp.WithServerWorkingDirectory(home))
+	}
+	if runtime.GOOS == "windows" {
+		opts = append(opts, sftp.WindowsRootEnumeratesDrives())
+	}
+	srv, err := sftp.NewServer(sess, opts...)
+	if err != nil {
+		s.finish(sess, audit.Event{Outcome: "failed", Detail: "sftp: " + err.Error()}, "tailpaw: cannot start the SFTP server", exitSpawnError)
+		return
+	}
+	err = srv.Serve()
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	// The exit status has to go out before the channel closes: sent after,
+	// it is lost, and scp reports a successful transfer as failed.
+	// (From tailcat's tailcat_sftp.go. Copyright (c) Tailscale Inc & contributors, BSD-3-Clause.)
+	code := 0
+	ev := audit.Event{Detail: "subsystem sftp"}
+	switch {
+	case err != nil:
+		code, ev.Outcome, ev.Detail = 1, "failed", "subsystem sftp: "+err.Error()
+	default:
+		ev.Outcome = "ok"
+	}
+	sess.Exit(code) //nolint:errcheck
+	srv.Close()
+	ev.DurationMS = time.Since(start).Milliseconds()
+	s.log(s.sessionEvent(sess, client, ev))
+}
+
+// sessionEnv turns the environment the client asked for into entries for
+// the command. The peer is authenticated, so its requests are honored.
+func sessionEnv(sess gliderssh.Session) []string {
+	var env []string
+	for _, kv := range sess.Environ() {
+		if key, _, ok := strings.Cut(kv, "="); ok && key != "" {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// runCommand runs the command of an ordinary SSH session and reports its
+// exit status. The command's whole process tree belongs to the session:
+// it is ended when the command exits, and sooner if the client goes away
+// or interrupts. Anything meant to outlive the session is a task.
+func (s *Server) runCommand(sess gliderssh.Session, client string) {
+	start := time.Now()
+	cmd := sess.RawCommand()
+	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "exec " + truncate(cmd, 2048)}))
+
+	end := func(ev audit.Event, code int) {
+		ev.DurationMS = time.Since(start).Milliseconds()
+		ev.ExitCode = &code
+		s.log(s.sessionEvent(sess, client, ev))
+	}
+	if len(cmd) > maxCommandBytes {
+		end(audit.Event{Outcome: "denied", Detail: "command longer than the limit"}, exitTooLong)
+		s.finish(sess, audit.Event{}, fmt.Sprintf("tailpaw: the command is longer than %d bytes", maxCommandBytes), exitTooLong)
+		return
+	}
+
+	proc, err := shellrun.Start(shellrun.Spec{
+		Shell:  s.opts.DefaultShell,
+		Script: cmd,
+		Env:    sessionEnv(sess),
+		Stdin:  true,
+	})
+	if err != nil {
+		end(audit.Event{Outcome: "failed", Detail: "cannot start: " + err.Error()}, exitSpawnError)
+		s.finish(sess, audit.Event{}, "tailpaw: cannot start the command: "+err.Error(), exitSpawnError)
+		return
+	}
+	defer proc.Close()
+	ctx := sess.Context()
+
+	// Whatever the client sends, until it closes its side.
+	go func() {
+		defer proc.Stdin().Close()
+		io.Copy(proc.Stdin(), sess) //nolint:errcheck // a closed channel or pipe ends the copy
+	}()
+
+	// An interrupt or a lost client ends the command. Without a terminal
+	// there is no console to deliver a Ctrl-C to, so signals are taken to
+	// mean "stop".
+	sigs := make(chan gliderssh.Signal, 16)
+	sess.Signals(sigs)
+	go func() {
+		defer sess.Signals(nil)
+		for {
+			select {
+			case <-ctx.Done():
+				proc.Kill() //nolint:errcheck
+				return
+			case sig, ok := <-sigs:
+				if !ok {
+					return
+				}
+				switch sig {
+				case gliderssh.SIGINT, gliderssh.SIGTERM, gliderssh.SIGKILL, gliderssh.SIGHUP, gliderssh.SIGQUIT:
+					proc.Kill() //nolint:errcheck
+					return
+				}
+			}
+		}
+	}()
+
+	var open atomic.Int32
+	open.Store(2)
+	pumps := make(chan struct{})
+	pump := func(dst io.Writer, src io.Reader) {
+		io.Copy(dst, src) //nolint:errcheck // a failed write means the client is gone
+		if open.Add(-1) == 0 {
+			close(pumps)
+		}
+	}
+	go pump(sess, proc.Stdout())
+	go pump(sess.Stderr(), proc.Stderr())
+
+	code, _ := proc.Wait()
+	// The command has exited. End whatever it left behind, which also
+	// releases the streams, then collect what is still in them.
+	proc.Kill() //nolint:errcheck // nothing left is the good case
+	select {
+	case <-pumps:
+	case <-time.After(drainGrace):
+	}
+	proc.Close()
+
+	sess.CloseWrite() //nolint:errcheck // EOF
+	sess.Exit(code)   //nolint:errcheck
+	end(audit.Event{Outcome: "ok", Detail: ""}, code)
+}

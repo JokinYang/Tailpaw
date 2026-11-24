@@ -22,6 +22,11 @@ var ErrUnsupported = errors.New("winproc: unsupported on this platform")
 type Options struct {
 	// Args is the command line, argv style: Args[0] is the program.
 	Args []string
+	// CommandLine, when set, is passed to CreateProcess as is, instead of
+	// the command line composed from Args. A Windows shell parses its own
+	// command line and has no use for the \" that argv escaping produces,
+	// so a script handed to one must not go through Args. Windows only.
+	CommandLine string
 	// Env is the child's whole environment as KEY=value lines. Nil means
 	// the parent's.
 	Env []string
@@ -49,8 +54,12 @@ type ConsoleOptions struct {
 
 // Process is a started child process.
 //
-// Drain Stdout and Stderr before Wait: some platforms close them once the
-// process has exited. After Wait, call Close.
+// Read Stdout and Stderr while the process runs, never only after Wait:
+// some platforms close them once the process has exited. Wait returns when
+// the main process exits, but the streams only reach EOF once nothing in
+// the tree holds them any more, and a process the command left behind does.
+// So the order that always works is Wait, Kill (which then only ends what
+// is left), read to EOF, Close.
 type Process struct {
 	impl      *proc
 	closeOnce sync.Once
@@ -59,7 +68,7 @@ type Process struct {
 
 // Start launches a child process.
 func Start(opts Options) (*Process, error) {
-	if len(opts.Args) == 0 {
+	if len(opts.Args) == 0 && opts.CommandLine == "" {
 		return nil, errors.New("winproc: no args")
 	}
 	p, err := start(opts)

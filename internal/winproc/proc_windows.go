@@ -105,9 +105,14 @@ func start(o Options) (*proc, error) {
 	}
 	clearInheritedCtrlCIgnore()
 
-	cmdline, err := windows.UTF16FromString(windows.ComposeCommandLine(o.Args))
+	cmdline, err := windows.UTF16FromString(o.CommandLine)
 	if err != nil {
 		return nil, fmt.Errorf("winproc: command line: %w", err)
+	}
+	if o.CommandLine == "" {
+		if cmdline, err = windows.UTF16FromString(windows.ComposeCommandLine(o.Args)); err != nil {
+			return nil, fmt.Errorf("winproc: command line: %w", err)
+		}
 	}
 	var dir *uint16
 	if o.Dir != "" {

@@ -21,6 +21,9 @@ func start(o Options) (*proc, error) {
 	if o.Console != nil {
 		return nil, ErrUnsupported
 	}
+	if o.CommandLine != "" {
+		return nil, ErrUnsupported
+	}
 	cmd := exec.Command(o.Args[0], o.Args[1:]...)
 	if o.Env != nil {
 		cmd.Env = o.Env

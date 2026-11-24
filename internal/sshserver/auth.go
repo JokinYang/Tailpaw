@@ -1,0 +1,247 @@
+package sshserver
+
+import (
+	"errors"
+	"net"
+	"time"
+	"unicode/utf8"
+
+	gliderssh "github.com/tailscale/gliderssh"
+	gossh "golang.org/x/crypto/ssh"
+
+	"tailpaw/internal/audit"
+	"tailpaw/internal/clients"
+)
+
+// authLevel is what a connection has proved so far.
+type authLevel int
+
+const (
+	authNone authLevel = iota
+	// authFull is an enrolled public key.
+	authFull
+	// authRestricted is the pairing code, which only reaches the tailpaw
+	// subsystem, to enroll a key properly.
+	authRestricted
+)
+
+var errDenied = errors.New("permission denied")
+
+// authFailureDelay slows guessing. It only holds up the connection that
+// failed.
+const authFailureDelay = 500 * time.Millisecond
+
+// Keys for the per-connection state the callbacks leave for later ones.
+var (
+	ctxKeyOrigin  = &struct{ name string }{"origin"}
+	ctxKeyAuth    = &struct{ name string }{"auth"}
+	ctxKeyName    = &struct{ name string }{"client-name"}
+	ctxKeyPending = &struct{ name string }{"pending-key"}
+	ctxKeyCounted = &struct{ name string }{"failure-counted"}
+	ctxKeyAudited = &struct{ name string }{"auth-audited"}
+)
+
+// source is where a connection came from.
+type source struct {
+	Origin Origin
+	Remote string
+}
+
+func originOf(ctx gliderssh.Context) Origin {
+	if o, ok := ctx.Value(ctxKeyOrigin).(Origin); ok {
+		return o
+	}
+	return OriginLAN
+}
+
+func sourceOf(ctx gliderssh.Context) source {
+	return source{Origin: originOf(ctx), Remote: ctx.RemoteAddr().String()}
+}
+
+// throttleKey names who a failed authentication is charged to: the LAN
+// address the connection came from, or all tunnel connections together.
+func throttleKey(origin Origin, remote net.Addr) string {
+	if origin.Tunnel() {
+		return "tunnel"
+	}
+	host, _, err := net.SplitHostPort(remote.String())
+	if err != nil {
+		host = remote.String()
+	}
+	return "lan:" + host
+}
+
+// connStarted runs before the handshake. It records where the connection
+// came from and drops it at once when its source is throttled.
+func (s *Server) connStarted(ctx gliderssh.Context, conn net.Conn) net.Conn {
+	origin := OriginLAN
+	if oc, ok := conn.(*originConn); ok {
+		origin = oc.origin
+		conn = oc.Conn
+	}
+	ctx.SetValue(ctxKeyOrigin, origin)
+	ev := audit.Event{Type: "connect", Origin: origin.String(), Remote: conn.RemoteAddr().String()}
+	if s.limiter.blocked(throttleKey(origin, conn.RemoteAddr())) {
+		ev.Outcome, ev.Detail = "denied", "too many failed authentications"
+		s.log(ev)
+		return nil // the caller closes the connection
+	}
+	ev.Outcome = "ok"
+	s.log(ev)
+	return conn
+}
+
+// connFailed records a handshake that did not complete. Failures are
+// counted in the auth callbacks, once per connection; this is only the
+// record.
+func (s *Server) connFailed(conn net.Conn, err error) {
+	var authErr gossh.ServerAuthError
+	ev := audit.Event{Type: "auth", Outcome: "failed", Remote: conn.RemoteAddr().String()}
+	if errors.As(err, &authErr) {
+		ev.Detail = "authentication failed"
+	} else {
+		ev.Detail = "handshake: " + err.Error()
+	}
+	s.log(ev)
+}
+
+// publicKeyAuth decides whether a public key may authenticate.
+//
+// The callback also runs when a client merely asks whether a key would be
+// acceptable, before signing anything, so nothing may be enrolled here: an
+// unknown key is admitted provisionally and enrolled only when it goes on
+// to open a session, which it can only do with a verified signature.
+func (s *Server) publicKeyAuth(ctx gliderssh.Context, key gliderssh.PublicKey) error {
+	if c, ok := s.opts.Clients.Lookup(key); ok {
+		ctx.Lock()
+		s.markFullLocked(ctx, c)
+		ctx.Unlock()
+		return nil
+	}
+	src := sourceOf(ctx)
+	if src.Origin.Tunnel() && s.opts.Clients.EnrollmentOpen() {
+		ctx.SetValue(ctxKeyPending, key)
+		return nil
+	}
+	s.authDenied(ctx, "publickey "+gossh.FingerprintSHA256(key)+": not enrolled")
+	return errDenied
+}
+
+// keyboardInteractiveAuth checks the pairing code. The method is offered to
+// every connection, but it only counts for one from the LAN, while a
+// pairing window is open.
+func (s *Server) keyboardInteractiveAuth(ctx gliderssh.Context, challenger gossh.KeyboardInteractiveChallenge) bool {
+	src := sourceOf(ctx)
+	if src.Origin != OriginLAN || !s.opts.Clients.PairingWindowOpen() {
+		s.authDenied(ctx, "pairing code: no pairing window is open for LAN connections")
+		return false
+	}
+	answers, err := challenger(ctx.User(), "Pair this client with the device. The code is shown by `tailpaw agent pair` on it.",
+		[]string{"Pairing code: "}, []bool{false})
+	if err != nil || len(answers) != 1 || !s.opts.Clients.CheckPairingCode(string(answers[0])) {
+		s.authDenied(ctx, "pairing code: wrong or expired")
+		return false
+	}
+	ctx.SetValue(ctxKeyAuth, authRestricted)
+	s.log(audit.Event{Type: "auth", Outcome: "ok", Origin: src.Origin.String(), Remote: src.Remote, User: ctx.User(), Detail: "pairing code"})
+	return true
+}
+
+// authDenied records a refused authentication. Each connection is charged
+// once, however many keys it tried: a client with several keys in its
+// agent is not a brute-force attempt. The connection's handshake is also
+// held up a little, to slow guessing.
+func (s *Server) authDenied(ctx gliderssh.Context, reason string) {
+	src := sourceOf(ctx)
+	s.log(audit.Event{Type: "auth", Outcome: "denied", Origin: src.Origin.String(), Remote: src.Remote, User: ctx.User(), Detail: reason})
+	ctx.Lock()
+	counted, _ := ctx.Value(ctxKeyCounted).(bool)
+	if !counted {
+		ctx.SetValue(ctxKeyCounted, true)
+	}
+	ctx.Unlock()
+	if !counted {
+		s.limiter.fail(throttleKey(src.Origin, ctx.RemoteAddr()))
+	}
+	time.Sleep(authFailureDelay)
+}
+
+// markFullLocked records a successful key authentication. The context's
+// lock must be held.
+func (s *Server) markFullLocked(ctx gliderssh.Context, c clients.Client) {
+	ctx.SetValue(ctxKeyAuth, authFull)
+	ctx.SetValue(ctxKeyName, c.Name)
+	s.limiter.reset(throttleKey(originOf(ctx), ctx.RemoteAddr()))
+	if _, done := ctx.Value(ctxKeyAudited).(bool); !done {
+		ctx.SetValue(ctxKeyAudited, true)
+		s.log(audit.Event{Type: "auth", Outcome: "ok", Origin: originOf(ctx).String(),
+			Remote: ctx.RemoteAddr().String(), User: ctx.User(), Client: c.Name, Key: c.Fingerprint, Detail: "publickey"})
+	}
+}
+
+// resolve returns what the connection has proved, and by whom. It is called
+// when the connection first asks for something, a session or a forward.
+// That is the moment a provisionally admitted key is enrolled.
+func (s *Server) resolve(ctx gliderssh.Context) (authLevel, string) {
+	ctx.Lock()
+	defer ctx.Unlock()
+	if lvl, _ := ctx.Value(ctxKeyAuth).(authLevel); lvl != authNone {
+		name, _ := ctx.Value(ctxKeyName).(string)
+		return lvl, name
+	}
+	key, _ := ctx.Value(ctxKeyPending).(gossh.PublicKey)
+	if key == nil {
+		return authNone, ""
+	}
+	if c, ok := s.opts.Clients.Lookup(key); ok {
+		s.markFullLocked(ctx, c)
+		return authFull, c.Name
+	}
+	// Another connection may have paired in the meantime; then this one is
+	// no longer welcome.
+	if !s.opts.Clients.EnrollmentOpen() {
+		return authNone, ""
+	}
+	c, err := s.opts.Clients.Add(key, ctx.User(), "tunnel")
+	if err != nil {
+		s.opts.Logf("sshserver: enrolling %s: %v", gossh.FingerprintSHA256(key), err)
+		return authNone, ""
+	}
+	s.markFullLocked(ctx, c)
+	s.log(audit.Event{Type: "enroll", Outcome: "ok", Origin: originOf(ctx).String(),
+		Remote: ctx.RemoteAddr().String(), User: ctx.User(), Client: c.Name, Key: c.Fingerprint})
+	return authFull, c.Name
+}
+
+// sessionRequestAllowed decides, per request, whether the connection may
+// have it. It runs before the request is accepted, so a refusal reaches the
+// client as a failed request.
+func (s *Server) sessionRequestAllowed(sess gliderssh.Session, requestType string) bool {
+	lvl, client := s.resolve(sess.Context())
+	allowed := false
+	switch requestType {
+	case "exec", "shell":
+		allowed = lvl == authFull
+	case "subsystem":
+		// A restricted session exists to enroll a key, nothing else.
+		allowed = lvl == authFull || (lvl == authRestricted && sess.Subsystem() == TailpawSubsystem)
+	}
+	if !allowed {
+		s.log(audit.Event{Type: "session", Outcome: "denied", Origin: originOf(sess.Context()).String(),
+			Remote: sess.RemoteAddr().String(), User: sess.User(), Client: client,
+			Detail: requestType + " " + truncate(sess.RawCommand()+sess.Subsystem(), 256)})
+	}
+	return allowed
+}
+
+// truncate shortens s to at most n bytes without cutting a character.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := s[:n]
+	for len(cut) > 0 && !utf8.RuneStart(s[len(cut)]) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "…"
+}
