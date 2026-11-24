@@ -17,9 +17,8 @@ import (
 //
 // golang.org/x/net/ipv4 is no help here: its SetControlMessage is a stub that
 // answers "not implemented". The socket option works all the same (IP_PKTINFO
-// on UDP sockets arrived in Windows 10 1703; measured on Windows 11), and
-// net.UDPConn.ReadMsgUDP hands out the control message. It leaves the parsing
-// to the caller.
+// has been in Windows since XP), and net.UDPConn.ReadMsgUDP hands out the
+// control message. It leaves the parsing to the caller.
 type dstConn struct {
 	udp   *net.UDPConn
 	oob   []byte
