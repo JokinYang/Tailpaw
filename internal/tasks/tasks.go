@@ -199,6 +199,9 @@ func NewRegistry(dir string, lim Limits) (*Registry, error) {
 	return &Registry{dir: dir, lim: lim.withDefaults(), tasks: map[ID]*Task{}, now: time.Now}, nil
 }
 
+// Limits returns the limits in force, defaults filled in.
+func (r *Registry) Limits() Limits { return r.lim }
+
 // Start runs spec at once, or queues it when MaxRunning tasks are already
 // running. It fails only for an invalid spec or a process that cannot be
 // started; a queued task that later fails to start ends with Outcome

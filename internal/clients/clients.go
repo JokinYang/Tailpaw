@@ -28,6 +28,29 @@ import (
 // the current one stops working, right or wrong.
 const MaxPairingAttempts = 5
 
+// ValidName reports whether name can name a client or a device: 1 to 63
+// ASCII characters among letters, digits, '-', '_' and '.', starting and
+// ending with a letter or a digit. It is also usable as a file name and as
+// a command-line argument without quoting.
+func ValidName(name string) error {
+	if len(name) == 0 || len(name) > 63 {
+		return fmt.Errorf("clients: name %q must have 1 to 63 characters", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' {
+			if i == 0 || i == len(name)-1 {
+				if c == '-' || c == '_' || c == '.' {
+					return fmt.Errorf("clients: name %q must start and end with a letter or a digit", name)
+				}
+			}
+			continue
+		}
+		return fmt.Errorf("clients: name %q may only contain letters, digits, '-', '_' and '.'", name)
+	}
+	return nil
+}
+
 // Client is one enrolled public key.
 type Client struct {
 	Name        string    `json:"name"`
@@ -135,6 +158,9 @@ func (s *Store) Add(key ssh.PublicKey, name, via string) (Client, error) {
 	}
 	if c.Name == "" {
 		c.Name = "client-" + shortFingerprint(c.Fingerprint)
+	}
+	if err := ValidName(c.Name); err != nil {
+		return Client{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

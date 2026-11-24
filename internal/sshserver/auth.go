@@ -13,17 +13,53 @@ import (
 	"tailpaw/internal/clients"
 )
 
-// authLevel is what a connection has proved so far.
-type authLevel int
+// AccessLevel is what a connection proved when it authenticated.
+type AccessLevel int
 
 const (
-	authNone authLevel = iota
-	// authFull is an enrolled public key.
-	authFull
-	// authRestricted is the pairing code, which only reaches the tailpaw
-	// subsystem, to enroll a key properly.
-	authRestricted
+	// AccessNone is a connection that has not authenticated.
+	AccessNone AccessLevel = iota
+	// AccessFull is an enrolled public key.
+	AccessFull
+	// AccessPairingCode is the pairing code, which reaches the tailpaw
+	// subsystem to enroll a key, and nothing else.
+	AccessPairingCode
 )
+
+// authLevel aliases AccessLevel inside the package.
+type authLevel = AccessLevel
+
+const (
+	authNone       = AccessNone
+	authFull       = AccessFull
+	authRestricted = AccessPairingCode
+)
+
+// Access describes an authenticated connection, for subsystem handlers.
+type Access struct {
+	Level  AccessLevel
+	Client string // the enrolled client's name; empty unless Level is AccessFull
+	Origin Origin
+	User   string // the account name the client asked for
+}
+
+// EnrollAllowed reports whether this connection may enroll a key: only one
+// that authenticated with a pairing code may.
+func (a Access) EnrollAllowed() bool { return a.Level == AccessPairingCode }
+
+// SessionAccess reports what the connection behind a session proved.
+func SessionAccess(ctx gliderssh.Context) Access {
+	a := Access{Origin: originOf(ctx), User: ctx.User()}
+	ctx.Lock()
+	defer ctx.Unlock()
+	if lvl, _ := ctx.Value(ctxKeyAuth).(authLevel); lvl != authNone {
+		a.Level = lvl
+		if lvl == authFull {
+			a.Client, _ = ctx.Value(ctxKeyName).(string)
+		}
+	}
+	return a
+}
 
 var errDenied = errors.New("permission denied")
 
@@ -203,6 +239,11 @@ func (s *Server) resolve(ctx gliderssh.Context) (authLevel, string) {
 		return authNone, ""
 	}
 	c, err := s.opts.Clients.Add(key, ctx.User(), "tunnel")
+	if err != nil {
+		// The account name the client asked for may not make a valid
+		// name; a derived one is still better than turning the client away.
+		c, err = s.opts.Clients.Add(key, "", "tunnel")
+	}
 	if err != nil {
 		s.opts.Logf("sshserver: enrolling %s: %v", gossh.FingerprintSHA256(key), err)
 		return authNone, ""

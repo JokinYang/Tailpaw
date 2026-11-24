@@ -65,6 +65,16 @@ func Default() Shell { return defaultShell }
 // Available lists the shells that exist on this machine, default first.
 func Available() []Info { return available() }
 
+// Known reports whether sh is one of the shells Available lists.
+func Known(sh Shell) bool {
+	for _, i := range available() {
+		if i.Shell == sh {
+			return true
+		}
+	}
+	return false
+}
+
 // Start runs spec and returns the running process. Read its output while it
 // runs; see winproc.Process for the order of Wait, Kill and Close.
 func Start(spec Spec) (*winproc.Process, error) {

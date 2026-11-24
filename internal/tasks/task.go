@@ -15,6 +15,11 @@ import (
 	"tailpaw/internal/winproc"
 )
 
+// killSettle bounds how long Kill waits for the task to be finished after
+// the process was killed: the tree is ended and the streams are drained
+// in that time, or something escaped and the task ends without them.
+const killSettle = 15 * time.Second
+
 // Task is one running or finished command.
 type Task struct {
 	id      ID
@@ -132,6 +137,18 @@ func (t *Task) Read(st Stream, offset int64, max int) Chunk {
 	return s.read(offset, max)
 }
 
+// Length is how many bytes the stream has received. A stream the task does
+// not have has length 0.
+func (t *Task) Length(st Stream) int64 {
+	t.mu.Lock()
+	s := t.streams[st]
+	t.mu.Unlock()
+	if s == nil {
+		return 0
+	}
+	return s.length()
+}
+
 // WaitOutput long-polls one stream: it returns once there is something
 // after the given offset, or the stream has ended, or ctx ends. When ctx
 // ends first, the chunk may be empty and carry ctx.Err().
@@ -246,7 +263,16 @@ func (t *Task) Kill() error {
 	if proc == nil {
 		return nil
 	}
-	return proc.Kill()
+	if err := proc.Kill(); err != nil {
+		return err
+	}
+	// The task is finished once its output has been collected, and a caller
+	// of Kill expects to see that final state, not a task still running.
+	select {
+	case <-t.doneCh:
+	case <-time.After(killSettle):
+	}
+	return nil
 }
 
 // launch starts the process and its pumps. It is called with the
