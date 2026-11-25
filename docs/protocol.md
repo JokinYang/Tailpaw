@@ -23,11 +23,11 @@ Tailpaw 有四种线格式，都版本化、都两端共用（`internal/protocol
 
 | 码 | 名称 | 含义 |
 |---|---|---|
-| 1001 | `task_not_found` | 没有这个任务 |
-| 1002 | `too_many_tasks` | 并发任务已满 |
+| 1001 | `task_not_found` | 没有这个任务。控制通道的 `agent.revoke` 找不到这个名字或指纹的客户端时，回的也是它 |
+| 1002 | `too_many_tasks` | 保留的码，设备现在不发出：任务满额时排队，见下面 `task.start` 的移交语义 |
 | 1003 | `forbidden` | 这个会话不许调该方法（如配对码会话调 `task.*`） |
 | 1004 | `pairing_required` | 设备端无人批准这把钥匙 |
-| 1005 | `spawn_error` | 命令无法启动 |
+| 1005 | `spawn_error` | 命令无法启动。排队中的任务轮到时启动失败不回错误，任务以 `outcome: spawn_error` 结束 |
 | 1006 | `unsupported` | 平台不支持（如无终端时调 `task.resize`） |
 
 ### 方法
@@ -44,21 +44,21 @@ Tailpaw 有四种线格式，都版本化、都两端共用（`internal/protocol
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
-| `device.pair_open` | `{minutes}` | `{expires_at}` |
+| `device.pair_open` | `{minutes}` | `{expires_at}`：配对码的到期时刻，取 5 分钟与窗口长度中较小的那个，不是窗口的结束时刻——那个要看 `agent.pair` 的 `window_until` 或 `agent.status` 里配对窗口的状态 |
 | `task.start` | `{command, shell?, dir?, env?, encoding?, stdin?, tty?, cols?, rows?, timeout_s?, wait_s?, inline_bytes?}` | `{task, output?}` |
 | `task.list` | — | `{tasks: [TaskInfo…]}`，最新的在前 |
 | `task.get` | `{id, wait_s?}` | `TaskInfo`（长轮询：`wait_s` 内结束即返回，否则返回当前状态） |
 | `task.output` | `{id, stream: stdout\|stderr\|tty, offset, max_bytes?, wait_s?}` | `{data, start, next, reset, eof}` |
 | `task.write` | `{id, data}` | `{written}` |
-| `task.close_input` | `{id}` | `{}`，给任务的标准输入 EOF |
+| `task.close_input` | `{id}` | `{}`，给任务的标准输入 EOF；stdin 已经关闭或任务已经结束时照样成功（要的是「输入到头了」这个状态）。排队中的任务在启动时就拿到 EOF |
 | `task.resize` | `{id, cols, rows}` | `{}` |
 | `task.kill` | `{id}` | `TaskInfo` |
 | `task.remove` | `{id}` | `{}`，只能删已结束的 |
 | `pty.open` / `pty.read` / `pty.write` / `pty.resize` / `pty.close` | 终端在协议层的别名 | 同对应的 `task.*` |
 
-**`TaskInfo`**：`{id, status: queued\|running\|finished, outcome: success\|error\|timeout\|killed, exit_code, command, shell, dir, started_at, finished_at, timed_out, tty, stdout_bytes, stderr_bytes, error}`。
+**`TaskInfo`**：`{id, status: queued\|running\|finished, outcome: success\|error\|timeout\|killed\|spawn_error, exit_code, command, shell, dir, started_at, finished_at, timed_out, tty, stdout_bytes, stderr_bytes, error}`。`queued` 是任务已登记、在等运行名额：设备同时运行 4 个任务，第 5 个起排队，前面的结束一个就自动启动一个；排队中被 `task.kill` 的任务直接以 `outcome: killed` 结束。
 
-**`task.start` 的移交语义**：`wait_s` 内结束则 `output` 带着头尾各 `inline_bytes` 的输出一次返回；没结束则不带 `output`、`task.status` 是 `running`，任务继续跑，**不会被重复提交**。之后用 `task.output` 从偏移续读（`reset: true` 表示该偏移已被环形缓冲覆盖，`start` 是仍持有的最老字节）。
+**`task.start` 的移交语义**：`wait_s`（至多 300 秒）内结束则 `output` 一次返回，每条流最多 `inline_bytes` 个字节，这是该流的总量——超出的部分丢中间、留头尾各一半；没结束则不带 `output`，任务继续跑，**不会被重复提交**，`task.status` 是 `running`，还在排队的则是 `queued`。之后用 `task.output` 从偏移续读（`reset: true` 表示该偏移已被环形缓冲覆盖，`start` 是仍持有的最老字节）。
 
 **终端任务**：`tty: true` 的任务只有一条流 `tty`（终端把 stderr 并进了 stdout），输入经 `task.write`（一行以 `\r` 结尾），Ctrl-C 是写入字节 `0x03`。`command` 留空即运行设备的默认交互 shell。
 
@@ -69,7 +69,7 @@ Tailpaw 有四种线格式，都版本化、都两端共用（`internal/protocol
 | 方法 | 方向 | 用途 |
 |---|---|---|
 | `agent.status` | 命令行 → agent | 名称、数据目录、监听地址、进程号、设备描述（不含隧道地址）、客户端、配对窗口状态 |
-| `agent.pair` | → | `{minutes, yes}` → `{code, code_expires_at, window_until, pairing_string}` |
+| `agent.pair` | → | `{minutes, yes}` → `{code, code_expires_at, window_until, pairing_string}`；`minutes` 取 1–60，`code_expires_at` 取 5 分钟与窗口长度中较小的那个 |
 | `agent.confirm_enroll` | agent → 命令行 | `{name, fingerprint, remote}`，终端上的人回答 `{approved}` |
 | `agent.clients` | → | 已登记的客户端 |
 | `agent.revoke` | → | `{name \| fingerprint \| all}` |
@@ -113,7 +113,7 @@ CLI 的 `--json` 与 MCP 工具返回同一套结构：
 {"ok": false, "error": {"code": "unreachable", "message": "…", "detail": […], "hint": "…", "retryable": true}}
 ```
 
-错误码（本地侧，稳定）：`device_not_found`、`unreachable`、`host_key_mismatch`、`auth_failed`、`pairing_required`、`timeout`、`remote_error`、`too_many_tasks`、`rate_limited`、`unsupported`、`invalid_request`、`file_error`、`canceled`。
+错误码（本地侧，稳定）：`device_not_found`、`unreachable`、`host_key_mismatch`、`auth_failed`、`pairing_required`、`timeout`、`remote_error`、`unsupported`、`invalid_request`、`file_error`、`canceled`。
 
 MCP 里失败是工具错误（`isError: true`），其文本与结构化内容都是这个信封；连 SDK 自己拦下的参数错误也被包进信封（`invalid_request`）。
 
@@ -124,7 +124,26 @@ MCP 里失败是工具错误（`isError: true`），其文本与结构化内容�
 | 设备 | `list_devices`、`discover_devices`、`device_info` | 只读 |
 | 执行 | `exec`、`task_start`、`task_status`、`task_output`、`task_write`、`task_kill`、`task_list` | `task_status`/`task_output`/`task_list` 只读；`task_kill` 破坏性+幂等；`task_write` 破坏性；`exec`/`task_start` 破坏性 |
 | 文件 | `list_dir`、`read_file`、`stat`、`write_file`、`upload`、`download` | 前三个只读；`write_file`/`download` 破坏性+幂等；`upload` 破坏性 |
-| 转发 | `forward`、`unforward` | `unforward` 破坏性 |
-| 终端 | `pty_open`、`pty_read`、`pty_write`、`pty_resize`、`pty_close` | `pty_read` 只读；`pty_open`/`pty_write`/`pty_close` 破坏性 |
+| 转发 | `forward`、`unforward` | `forward` 既不标只读也不标破坏性；`unforward` 破坏性 |
+| 终端 | `pty_open`、`pty_read`、`pty_write`、`pty_resize`、`pty_close` | `pty_read` 只读；`pty_open`/`pty_write`/`pty_close` 破坏性；`pty_resize` 幂等，既不标只读也不标破坏性 |
 
 每个工具的 `device` 参数在恰好只配对了一台设备时可省略。所有工具都对网络另一头的设备操作，`openWorldHint` 一律为真。
+
+`discover_devices` 是每台设备一条：设备从它的每个地址各应答一次，都列在 `addresses` 里，最快的在前。命令行的 `discover --json` 也按设备归并，字段是 `answers`。
+
+`task_write` 带 `close: true` 时在写入之后关闭任务的 stdin（也可以什么都不写、只关闭）：这是让读到 EOF 为止的程序自己结束的办法，对应协议里的 `task.close_input` 和命令行的 `tailpaw write --close`。返回的 `closed` 说明 stdin 已关闭。任务在这两步之间自己结束了也没关系：`close` 要的是输入到头，已经到头了就不算错。往已经结束、或者还在排队没启动的任务上写数据则会被拒绝，错误里说明原因。
+
+**上限**。工具自己就拦下的参数错误回 `invalid_request`，不必等设备：
+
+| 项 | 值 |
+|---|---|
+| 命令长度（`exec`、`task_start`、`pty_open`） | 至多 8 KiB |
+| 一次调用写入的字节（`task_write`、`pty_write`、`write_file`） | 至多 512 KiB，再多用 `upload` |
+| `read_file` 的 `max_bytes` | 默认 1 MiB，至多 8 MiB |
+| `exec` 的 `inline_bytes` | 每条流默认 64 KiB，至多 256 KiB |
+| `task_output`、`pty_read` 的 `max_bytes` | 默认 64 KiB，至多 384 KiB |
+| `exec`、`task_status`、`task_output`、`pty_read` 的 `wait_s` | 至多 300 秒，不能为负 |
+
+**与命令行不同的一处**。MCP `forward` 的映射写成 `8080` 而不带本地端口时，本地监听一个空闲端口，实际端口在返回的 `local_port` 里；命令行的 `tailpaw forward` 则在本地的同一个端口上监听。`exec` 的 `wait_s: 0` 与命令行的 `--wait 0` 是同一个意思：还在跑的命令立刻以移交的形式回来。
+
+**几个命令行没有的返回字段**：`exec` 移交时带 `next`，一段说明接下来怎么跟、怎么结束的文字；`read_file` 带 `binary`（读到的开头有 NUL 字节，就不给 `data`，要原始字节用 `raw` 或 `download`）和 `sha256`；`task_write` 带 `closed`。

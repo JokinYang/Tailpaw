@@ -45,7 +45,8 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 所以 **Tailpaw 永远不设置 `tailcat.Client.Key`**：每构造一个客户端就是一个新节点。由此：
 
 - 本地身份里不再有持久节点密钥，只有 SSH 密钥。
-- “按节点公钥准入并在 SSH 认证时钉扎”的设计取消。隧道层的安全本来就靠 PSK；`AllowClient` 留空。`clients.json` 只记录 SSH 公钥。
+- “按节点公钥准入并在 SSH 认证时钉扎”的设计取消。隧道层的安全本来就靠 PSK；`AllowClient` 不拿来准入（这个钩子对谁都放行，只是借它在客户端宣告时被叫到一声，好把节点记下来、用完忘掉，见第 40 项）。`clients.json` 只记录 SSH 公钥。
+- 同一条规则的另一面：每条连接都是一个新节点，设备就得在客户端用完之后忘掉它，否则对端只增不减（第 40 项）。
 - 计划里“已配对设备的未知节点公钥”那条负例测试随之取消。
 
 另外，并发拨号中出现过一次 5.13 秒的离群值（Linux，96 次里 1 次）：直连发现阶段丢了一个握手包，WireGuard 要 5 秒后才重传。**拨号预算因此不能低于 6 秒。**
@@ -77,7 +78,7 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 
 当时的清单，现状见下一节：
 
-- **Windows 防火墙提示与“公用”网络**：需要用真实的 agent 二进制绑定 `0.0.0.0`，届时会弹出系统提示，需人工配合。本机当前 Wi-Fi 正好是“公用”配置文件。（仍未做）
+- **Windows 防火墙提示与“公用”网络**：需要用真实的 agent 二进制绑定 `0.0.0.0`，届时会弹出系统提示，需人工配合。本机当前 Wi-Fi 正好是“公用”配置文件。（提示已经出现并被点过“允许”：机器上那两条名为 `tailpaw` 的规则就是它留下的；`agent install` 在公用网络上的真实验收仍未做。另见第 33 项，测试程序自己也触发过这个提示。）
 - **Linux systemd 用户单元**：需要一个真实的 Linux 主机（WSL 里没有 systemd 用户会话）。（仍未做）
 - **Linux 伪终端**（`creack/pty`）：属于交互终端里程碑。（已完成，见第 23 项）
 - **`conhost --headless` 在 Windows 10 上**是否同样可用。（仍未做）
@@ -96,28 +97,102 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 | 18 | 设备已明确拒绝 | 设备拒绝本机钥匙（`auth_failed` 只可能在主机密钥校验之后发生）时，其余路不必等预算 | 赛跑在第一个 `auth_failed` 处先取消再收尾；实测一次拒绝从 8.2 秒降到 3 秒以内 |
 | 19 | 设备关机时的内嵌中继 | 设备不在时中继端口是关的，但隧道客户端会一直重连到预算用完 | 建隧道前先花至多 1.5 秒看一眼中继端口 |
 | 20 | 配对地址与二维码 | 中继区域 1/2/3/4 个节点时地址分别 238/320/401/482 字符；地址裁到两个节点后二维码从 53 行降到 45 行 × 89 列 | `Identity.WANAddr` 固定最多带两个节点 |
-| 21 | Windows 设备的 SFTP 路径 | 设备的 SFTP 服务端按 Unix 语义判断绝对路径：`C:\x`、`C:/x` 被当成相对路径拼到工作目录后面，只有 `/C:/x` 能用 | 客户端把盘符路径规范成 `/C:/…`，回显时再转回 `C:\…` |
-| 22 | 二进制尺寸 | 带 tailcat 的 74 个裁剪标签：Windows 30.6 MB / Linux 30.3 MB；不带标签 34.4 MB。隧道层（gVisor 网络栈、WireGuard、DERP 客户端）约占 18–20 MB | 发布用 `scripts/build.sh` |
+| 21 | Windows 设备的 SFTP 路径 | 设备的 SFTP 服务端按 Unix 语义判断绝对路径：`C:\x`、`C:/x` 被当成相对路径拼到工作目录后面，只有 `/C:/x` 能用（当时测得如此；第 35 项之后设备自己给这类路径补上了斜杠，`C:/x` 也能用了） | 客户端把盘符路径规范成 `/C:/…`，回显时再转回 `C:\…` |
+| 22 | 二进制尺寸 | 带 tailcat 的 74 个裁剪标签：Windows 30.7 MB / Linux 30.4 MB（2026-11-26 的构建；最初测得 30.6 / 30.3）；不带标签 34.4 MB。隧道层（gVisor 网络栈、WireGuard、DERP 客户端）约占 18–20 MB | 发布用 `scripts/build.sh` |
 | 23 | Linux 伪终端 | WSL Ubuntu 20.04：17 个测试程序全部通过（终端测试开启）。经终端任务驱动 `python3 -i`（输入的表达式被求值、调整尺寸后程序读到新尺寸）与 `vim`（插入、保存、干净退出）均成功 | `tasks` 对终端的支持改为问 `winproc.ConsoleSupported()`（此前在非 Windows 平台写死为 false） |
 | 24 | 真实后台启动 | Windows 11：测试程序自身经 `conhost --headless` 再启动一次作为 agent，能被找到、配对、执行命令、停止，进程随之结束 | `tailpaw agent start` |
 | 25 | 真实 MCP 客户端 | Claude Code 2.1.332 以一次性 `--mcp-config` 接入，`list_devices` → `device_info` → `exec` 全部成功 | M4 验收 |
 
+第二轮（同日稍后）：用真实的发布二进制，在 Windows 11 主机与 WSL2 Ubuntu 20.04 这两套系统之间做实机验收，下面是它暴露出来的问题与结论。对应的代码与测试在各行的最后一列。
+
+| # | 验证项 | 结论 | 对实现的影响 |
+|---|---|---|---|
+| 26 | Linux 上命令退出后的输出 | 用 `exec.Cmd.StdoutPipe()` 时，`Wait()` 一返回父端管道就被关闭，缓冲里还没读完的字节丢了：读到管道只剩最后一段时停下、等进程退出再读，读到的是空 | 管道由 `winproc` 自己创建，父端只在 `Close()` 时关闭（`proc_unix.go`，`TestOutputOutlivesTheProcess`）。“主进程退出就是输出的终点”这条不变 |
+| 27 | 应用执行别名逃出 Job Object | 经 `WindowsApps\py.exe` 这样的别名启动的进程不在调用方的 Job 里，`TerminateJobObject` 杀不到它和它的后代 | 结束进程时按系统的父子进程表找后代，叶子先杀，用创建时间判断归属（`tree_windows.go`） |
+| 28 | PowerShell 怎么读 stdin | 按 `[Console]::InputEncoding` 解码，这个值在启动时读定，命令里再设无效，`Invoke-Expression`、点源 `$input` 都绕不过去；只有启动前 `chcp 65001` 有效 | UTF-8 模式下带 stdin 的任务：`chcp 65001`，并把脚本放进命令行（过长的经环境变量加一段引导代码）而不是 stdin（`shell_windows.go`） |
+| 29 | 握手超时不是钥匙被拒 | `x/crypto/ssh` 对任何握手失败都只报 `handshake failed`。把它当成 `auth_failed` 会让赛跑取消还在握手中的其它路径 | 只有 `unable to authenticate` 才算设备拒绝；其余按不可达、可重试处理（`client.go`，`TestClassifyHandshake`） |
+| 30 | 公网实例的默认中继表 | tailcat 的 `FetchDERPMap` 只有在**不**传 `DERPMapURL` 选项时才用默认地址；多传一个选项，新设备的公网实例就永远起不来 | 只在有缓存或显式 URL 时才追加选项（`tunnel/node.go` 的 `mapFetchOptions`，`TestNodeWithDefaultRelayMap`） |
+| 31 | 终端不该动用户自己的历史 | 交互式 PowerShell 的 PSReadLine 会显示“历史预测”（对读终端的程序来说等于已经输入的命令），并把敲进去的命令存进用户的历史；oh-my-zsh 无条件设置 `HISTFILE`；`python3 -i` 写 `~/.python_history`，`vim` 写 `~/.viminfo` | 交互 shell 启动时关闭 PSReadLine 的预测与历史保存；没有 `HISTFILE` 时设为 `/dev/null`；测试包 `internal/testenv` 把 `ZDOTDIR` 指到空目录，终端测试给解释器临时 HOME、给编辑器 `-i NONE` |
+| 32 | 一台设备多个地址的发现 | 每个地址各应答一次发现探针；带 TUN 的代理（本机的 Mihomo）还会把应答中转得以本机地址为来源。以前 `add --lan` 把它们当成多台设备 | 发现结果按设备归并、按往返时间排序，配对从最快的地址开始，只有不可达才换下一个（`pair.go` 的 `HeardPerDevice`、`PairLANAt`） |
+| 33 | 防火墙提示的另一个来源：测试程序 | `internal/agent` 的测试把 SSH 监听开在 `[::]:随机端口` 上。Windows 对每一个新的可执行文件路径弹一次“允许访问”，而 `go test` 每次都把测试程序放到新的临时目录——本机为此积累了 66 条指向 `agent.test.exe` 的规则 | 测试一律只监听 `127.0.0.1`（`startAgent`）。隧道层在 `cli`、`client`、`mcp`、`tunnel` 四个包的测试里会绑 UDP 的通配地址（tailscale 的 magicsock 写死了 `:%d`，tailcat 没有暴露改它的钩子）；这台机器上它们从没有留下过规则 |
+| 34 | 两套系统之间的验收 | 见下表 | — |
+| 35 | 系统自带的 OpenSSH 客户端对接设备 | 见下表。其中一个缺陷：OpenSSH 9 起的 `scp` 默认走 SFTP 协议，把远端路径原样发出；设备的 SFTP 服务端把不带前导斜杠的 `C:/…` 当成相对路径，`scp 文件 设备:C:/目录/` 报 `dest open: Failure` | 新包 `internal/sftpwire` 在请求到达服务端之前给这类路径补上斜杠，只在 Windows 上接入（`sshserver/session.go`） |
+| 36 | Windows 上密钥文件的保护 | Go 的 0600 在 Windows 上只影响只读属性，实际的保护来自目录继承的访问控制列表。OpenSSH 客户端要求私钥只有本人可读，否则以“权限过宽”拒用：在给文件多加了一条用户组的沙箱会话里，系统 `ssh` 正是这样拒用的 | 默认位置（用户配置目录下）继承到的只有本人、SYSTEM 和 Administrators，满足要求；`docs/security.md` 如实说明 |
+| 37 | 审计漏掉了子系统启动的命令 | 计划要求「每条命令」都进审计，但命令全文只有经典会话才记：`tailpaw exec`、`start` 和 MCP 工具启动的任务只留下一条 `subsystem tailpaw` 的会话事件。是一次文档审计发现的 | 经子系统启动的每条命令记一条 `task` 事件：客户端、命令的前 2 KiB、任务的 id，在它启动的那一刻就写入，不等一个可能要等很久的调用返回；启动不成的带原因（`sshserver.CommandEvent`，`internal/agent` 的 `startTask`，`TestCommandsAreOnRecord`） |
+| 38 | 退出状态与审计记录的先后 | 设备先给客户端发退出状态，再写「这条会话怎么结束的」审计记录。客户端一收到退出状态就去读审计，八次里约有一次还读不到 | 先记审计，再发退出状态；退出状态仍早于关闭通道（`session.go`、`terminal.go` 三处） |
+| 39 | Windows 上的交互程序 | 经终端任务驱动 `py -i`（Python 3.14 的新交互界面）与 `nvim` 0.11：提示符、回显与求值、键入后保存退出都对；调整到 137×41 后 `shutil.get_terminal_size()` 报的就是这个尺寸。新旧两种界面、调整后立刻键入还是等一秒，四种组合都不丢按键。经 `py` 别名启动的 python 不在任务的 Job 里，终端关闭后被父子表清理收掉 | M8 在 Windows 上的验收（`e2e_pty_windows_test.go`）。读 Python 3.13 起的输出要先去掉转义序列；等结果时不能等提示符，因为回显的命令本身就以提示符开头 |
+
+第 34、35 项的数据。环境：Windows 11 Pro 26100（简体中文，OpenSSH_for_Windows 9.5p1）作主机，WSL2 Ubuntu 20.04（OpenSSH 8.2p1）作第二套系统，两边各自运行发布件。涉及断外网的场景里，删掉了 WSL 的默认路由。
+
+**两套系统之间**（第 34 项）：
+
+| 场景 | 结果 |
+|---|---|
+| M6：WSL 断外网，`discover` → `add --lan` → `exec` | 发现到 Windows 设备并配对；`exec` 经 `lan-direct`，往返 6 毫秒 |
+| M7：关掉设备的直连端口（`--lan-mode tunnel`） | 只剩内嵌中继一条路，`exec` 经 `tunnel-lan`，往返 245 毫秒；限定 `--path lan-direct` 时报不可达 |
+| M5：新设备按默认选项启动 | 公网中继就绪；配对串 406 字符，二维码可显示（第 30 项修之前，新设备的公网实例起不来） |
+| Linux 设备：WSL 断外网，不带 `--no-wan` 冷启动 | 不阻塞；Windows 客户端对它 `discover`、`add`、`exec`、文件读写、端口转发都通过 |
+| 移交：`exec --wait 1` 跑一条 4 秒的命令 | 返回“仍在运行”和任务 id；`output --follow` 跟到结束；任务只提交了一次 |
+| 结束进程树 | 任务里用 `Start-Process` 留下的孙进程，`kill` 之后不复存在 |
+| 文件：3 MB 往返 | `put` 再 `get`，sha256 一致 |
+| MCP：`scripts/mcp-smoke.py` 的 49 项 | Linux↔Linux、Linux→Windows、Windows→Windows、Windows→Linux 四种组合全部通过（2026-11-26 修复之后是 50 项，见第 54 项） |
+| 发布件冒烟：`scripts/smoke.sh` | Linux 发布件，命令行 13 项 + MCP 49 项全部通过 |
+
+**系统自带的 OpenSSH 客户端**（第 35 项，M1）。客户端用的都是 Tailpaw 本地工具的私钥；设备的主机密钥先与配对时钉住的指纹核对过；传输的文件逐字节相同。
+
+| 客户端 → 设备 | `ssh` 命令、stdin | `sftp` | `scp`（SFTP 协议） | `scp`（旧协议） | `-L` 到设备回环 | `-L` 到非回环 |
+|---|---|---|---|---|---|---|
+| OpenSSH 8.2（Linux）→ Windows | 通过 | 通过 | 8.2 没有这种模式 | 通过，含递归目录 | 通过（`127.0.0.1`、`localhost`） | 被拒 |
+| OpenSSH 9.5（Windows）→ Windows | 通过 | 通过 | 修复前失败，修复后通过，含递归目录 | 通过 | 通过 | 被拒 |
+| OpenSSH 9.5（Windows）→ Linux | 通过 | 通过 | 通过，含递归目录 | 通过 | 通过 | 被拒 |
+
+两处要知道的：
+
+- Windows 设备上，Windows 自带的 `sftp` 客户端会先把 `C:/…`（和 `C:\…`）规范成 `/C:/…` 再发出，两种写法都能用；Linux 上的 `sftp` 却把 `C:/…` 当成相对路径，在客户端一侧拼上远端工作目录——服务端管不了，对它只能写 `/C:/…`。
+- 被拒的转发，`ssh` 那边看到的是 `open failed: administratively prohibited: tailpaw: only this device's own loopback services can be forwarded to`。
+
+第三轮（2026-11-26）：三路代码评审（设备与隧道、本地客户端与命令行、安装）各自交来原型和测量，下面的前几项由此而来；其余是随后的回归测试和写文档时对出来的。
+
+| # | 验证项 | 结论 | 对实现的影响 |
+|---|---|---|---|
+| 40 | 设备为每个隧道客户端留一个对端 | tailcat 的服务端从客户端第一次宣告起就记着这个节点，直到 `DisconnectClient`，没有别的路径会移除它；每个 Tailpaw 客户端又都是新节点。回环上实测：60 个一次性客户端之后对端数是 60，goroutine 从 98 涨到 218（每个对端 2 个）；再让 60 个只宣告、不连接的客户端各宣告一次（赛跑中输掉的那条路就是这样），又多 60 个。tailcat 找数据包的对端时要遍历这张表，所以越积越慢 | 设备的两个服务端都记下每个客户端节点，在它最后一条连接结束 10 秒后、或宣告后 30 秒内没开连接之后忘掉它（`tunnel/peers.go`，`TestClientsAreLetGoAfterTheirConnections`、`TestAnnouncedClientIsGivenTimeToConnect`）。30 秒是因为一条路端到端最多 15 秒，丢包时光宣告就可能占 10 秒；10 秒是因为 TCP 栈在本进程里，刚关的连接还要发 FIN、还要在 TIME-WAIT 里待 5 秒 |
+| 41 | 忘掉对端的两个前提 | **按节点计数**：`DisconnectClient` 不重置连接，只让它们停到超时。同一节点开着两条连接时忘掉它，另一条就永远停住。**延时，并且不在记账的锁里问服务端**：在连接的 `Close()` 里同步调 `DisconnectClient`，它要拿网络栈的锁，而另一条正在关闭的连接握着那把锁等记账——两者互相等死。评审的原型只在监听器上计数，只宣告不连接的那 60 个对端它收不回来 | 按节点计数、延时、先放锁再调（`TestClientIsKeptWhileItHasAConnection`；把这三条逐个弄坏，对应的测试都会失败）。WireGuard 设备里惰性建出的对端由 wireguard-go 自己在最后一次会话 540 秒后回收：修复后 120 个连接加 60 个只宣告的客户端跑完，37 秒时记账归零，近十分钟（592 秒）后对端数和 goroutine 都回到起点（98） |
+| 42 | 中继表缓存不分 URL | tailcat 是按 URL 问缓存的，磁盘上却只有一份，也不记来自哪个 URL：数据目录里存着公共中继表的设备改用自家中继的表，一小时内拿到的仍是公共那张 | 缓存旁边记下 URL 和 ETag，不是这个 URL 的不算命中；修复前留下的旧记录谁的也不算（`tunnel/mapcache.go`，`TestRelayMapCacheIsPerURL`） |
+| 43 | 给已经结束的任务关 stdin | `task_write` 带 `close` 是先写后关：读一行就自己退出的程序，常常在两步之间就结束了，于是「关」报错，agent 以为写失败了。排队中的任务更糟：关不掉，启动之后 stdin 一直开着 | 关闭要的是「输入到头了」这个状态，已经到头就不算错；排队中的任务在启动那一刻拿到 EOF。往已结束、已关闭或还没启动的任务上写仍然拒绝，并说明是哪种（`tasks.Task.CloseInput`，`TestClosingTheInput`、`TestClosingTheInputOfAFinishedTask`） |
+| 44 | 时长旗标的两个角落 | 裸数字大到放不进 `time.Duration` 时溢出成负数，`exec --wait` 把负数读作「立刻移交」；而 `--wait 0` 反而是默认的 10 秒（要立刻得写 `--wait=-1`），和 MCP 的 `wait_s: 0` 正相反 | 时长旗标不接受负数，放不下的按最长计；`--wait 0` 就是不等（`cli/flags.go`、`local_exec.go`，`TestDurationFlag`） |
+| 45 | 防火墙规则只覆盖一部分网络 | 规则按流量到达的那条连接的配置文件套用。专用局域网外加一块带流量的公用虚拟网卡（代理、VPN）的机器上，专用+域的规则让局域网进得来，`doctor` 却报成「整台机器在公用网络上、局域网进不来」；还有一种写法把「TCP 覆盖一个网络、UDP 覆盖另一个」当成没问题 | `doctor` 按每个活动网络上 TCP、UDP 是否都有规则生效来判断：全都不通才是错，部分通是提醒。它给出的安装命令带上 `--firewall-profile any`、非默认端口和数据目录（以前 `doctor --firewall-profile any` 建议的却是不带这个旗标的安装）。未提权的真实安装在公用网络上也提醒（以前只有空跑和提权之后提醒）。`tailpaw agent firewall --remove --dry-run` 只打印计划，什么都不问（`agentinstall`） |
+| 46 | 输出分页切在行与字符的边界 | 按 `max_bytes` 分页时，页在任意字节处截断：切在行中间，按行判断编码的读端读到半行就判错；切在多字节字符中间，两页都不是合法 UTF-8，中文输出从切点起全是乱码。内联输出的头尾也切在行中间 | 页优先停在行尾（8 KiB 内有行尾就停），否则停在字符边界；程序刚写出半个字符时先扣住不发；内联输出的头是整行、尾从整行开始（`agent/rpc.go`，`TestOutputIsCutWhereTextReadsWhole`、`TestCharacterBeingWrittenIsKeptBack`） |
+| 47 | 被中转的应答回的是哪个探针 | 带 TUN 的代理把发现应答中转得以本机地址为来源（第 32 项）。应答只带着探针的 nonce，按来源对不上「这是发给哪个地址的探针」，归并设备时就把代理的地址当成设备的一个地址 | 每个单播目的地一个 nonce，应答回显的是哪个就知道问的是哪；单播应答的来源记探针的目的地，不记数据报的来源（`discover/prober.go`，`TestProbeAnswerHandedBackFromElsewhere`） |
+| 48 | 配对时另一个设备在同一个地址上应答 | 代理的地址上应答的是本机自己的 agent。`PairLANAt` 原先只在不可达时才换下一个地址，遇到别的设备就直接失败 | 现有的主机密钥不是这台设备的，同样说明这个地址不是它的，换下一个（`client/pair.go`，`TestPairLANAtGoesOnWhenAnotherDeviceAnswers`）。`PairLAN` 的拨号预算是 6 秒，等操作者批准期间可以延长，批准之后到登记之前重新计时 |
+| 49 | 结束命令时别名留下的、还在启动的进程 | 第 27 项的父子表遍历会漏掉正在启动的：`pwsh` 下面的 `cmd.exe` 下面的 `py.exe`、`python.exe`，七次里漏六次——手工结束一个进程，它的父进程接着跑命令的下一行，可能又启动别的；别名正在启动的东西也还没出现在表里 | 找到的先挂起，再一遍遍找，直到下面没有新的（至多 4 遍，每遍间隔 20 毫秒）；然后结束 Job，剩下的通过攥着的句柄结束（句柄开着，进程号不会被复用）。`Close` 先挂起主进程、事后恢复，它只收走 Job 以外的东西。找不到的只有「启动它的父进程已经自己退了」的那一种，例如立刻退出的 `cmd.exe` 留下的 `py.exe`（`winproc/tree_windows.go`，`TestEndsWhatAnAliasStartedBelowAnotherCommand`、`TestFreezeTreeHoldsWhatIsBelow`） |
+| 50 | 引导代码在命令眼里留下的东西 | UTF-8 模式下超过 cmd 一行上限的命令经环境变量带过去，靠一段引导代码取出来。引导代码的变量留在命令的作用域里：`$s` 里是整条命令，严格模式下还多出一个未定义的参数 | 引导代码的变量改成私有的，传进去的 stdin 作为参数、由命令的第一条语句撤掉；环境变量在命令启动前删除（`shellrun/shell_windows.go`，`TestPowerShellCarriedCommandSeesNothingOfTheBootstrap`） |
+| 51 | 局域网上还没有地址的设备 | 用配对串添加的设备，注册表里只有公网这一条路。限定只要局域网路径时，没有路可赛跑：被当成「有一个对端没应答」，一个空错误被拆开读，进程带着 Go 的栈崩掉 | 没有候选的路就是不可达，带稳定的错误码（`client/client.go`，`TestDeviceWithNoAddressOnTheLANYet`） |
+| 52 | `discover --json` 与 `discover_devices` 一址一条 | 屏幕上已经是按设备一行（第 32 项），`--json` 和 MCP 工具却还是每个地址一条：有几个连接的设备看起来就像几台设备，`jq length` 数出来的是地址数 | 两处都按设备归并，一条里带着它应答的各个地址（`answers` / `addresses`），最快的在前（`client.DiscoverHeard`，`TestHeardAsJSON`、`TestDiscoverDevicesIsPerDevice`） |
+| 53 | `add --lan` 先问配对码，后说设备是哪台 | 问配对码的时候屏幕上还没有设备名和地址，「在哪配对的」那一行要配对成功之后才打印 | 交互时先打印设备名和应答的地址，再问配对码；带 `--code` 时和以前一样，配对成功后打印在哪配对的（`cli/local.go`，`TestPairOverLANWithSeveralAddresses`） |
+| 54 | 冒烟脚本动了设备用户的历史 | `scripts/mcp-smoke.py` 在设备上起 `py -i -q` 和不带 `-i NONE` 的 `nvim`：解释器把敲进去的三行写进用户自己的 `.python_history`。它的 `--remote` 指向哪个目录就递归删哪个目录 | 解释器拿到一个临时的主目录（Windows 上改 `USERPROFILE`，实测 `py` 启动器照样找得到 Python）；编辑器带 `-u NONE -N -i NONE -n`；`--remote` 当作父目录，脚本只用它下面自己的 `tailpaw-mcp-smoke/`，并且只删自己知道名字的文件，盘符根目录和带引号的路径直接拒绝。设备上没有 python 或 vi 时跳过对应那一段并打印 `SKIP`，不再中止。`scripts/smoke.sh` 在发现端口被别的 agent 占着时直接说出原因（第 31、33 项）。改完之后的第一次复验又抓到自己的一处：清理旧文件的命令把几个路径一个接一个地递给 `Remove-Item`，PowerShell 只取了第一个，第二次在同一台设备上跑就撞见自己上一次留下的文件。现在路径作为一个列表给出，「上一轮留下的文件已经不在了」本身也是一项检查（所以 MCP 冒烟是 50 项了） |
+| 55 | 命令行的诊断从几个 goroutine 里写同一个 stderr | Linux 上的竞态检测抓到：连接的三条路各在自己的 goroutine 里经 `-v` 写诊断，赛跑返回之后输掉的那条还在写。写的是终端时每一行是一次写调用，不会串行；但 `Options.Stderr` 是调用方给的，测试给的是一个缓冲区 | 诊断写 stderr 的出口一次只让一个写者进（`state.stderrLine`），MCP 服务器与 agent 的日志也走它；测试夹具的两个缓冲区改成带锁的 |
+| 56 | 探测器在同一轮里读写 nonce 表 | 给每个单播目的地一个 nonce（第 47 项）之后，套接字的目的地是逐个算的，算完一个就启动它的收包协程：第一个套接字已经开始收应答、读这一轮的 nonce 表，主协程还在为下一个套接字算目的地、往表里写。Linux 上的竞态检测抓到；Go 的 map 这样同时读写是致命错误，不只是竞争 | 所有套接字的目的地先全部算完，再启动任何一个（`discover/prober.go`）。第 55、56 两项是同一次检测的收获：修完一处抓到的问题要再跑一遍，第二遍才抓到这一处 |
+
+第 54 项还有一条教训。给 Linux 交叉编译测试程序时，MSYS 的路径转换让产物落进了仓库的 `tmp/`，一次「全量回归」跑的其实是几个小时前的旧测试程序：结果不算数，旧的测试还往用户的 `~/.zsh_history` 里写了 5 行、又写了一次 `~/.viminfo`（没有清理，留给用户决定）。跑测试之前先确认二进制是刚编译的。
+
 ## 待实机验证
 
-需要第二台机器、管理员权限或人工操作，尚未做：
+需要另一台物理机器、管理员权限或人工操作，尚未做：
 
 - **`tailpaw agent install` 的真实验收**（自启项、防火墙在专用与公用配置文件下各一次）。自动化覆盖到：确切的 netsh 命令、`--dry-run`、`doctor` 的全部判断；真实安装留给用户自己运行。
-- **断外网的同网段两机**：`discover` → `add --lan` → `exec`。同机回环覆盖了同样的代码路径，但没有真实的广播与防火墙。
-- **跨网络经公网中继**两机互连；`TAILPAW_TEST_PUBLIC_DERP=1` 的单机测试除外。
+- **两台物理机器、断外网的同网段**：`discover` → `add --lan` → `exec`。Windows 主机与 WSL2 之间已经跑通（第 34 项），但那是 NAT 网络：真实的广播、对方机器上的防火墙，只有两台物理机器才能验到。
+- **跨网络经公网中继**两机互连；`TAILPAW_TEST_PUBLIC_DERP=1` 的单机测试和新设备的公网就绪除外。
 - **Linux systemd 用户单元**（需要真实主机会话，WSL 里没有 systemd）。
 - **Windows 10**：`conhost --headless`、ConPTY 与挂起创建的组合。
 - **带界面的程序**在登录自启的会话里能否调试。
 
 ## 竞态检测（`go test -race`）
 
-- 除 `internal/tunnel` 外的全部包在 Windows 上带 `-race` 连跑多轮通过。隧道包不能这样测：竞态检测构建出的程序没有 Windows 清单，上游的 `wingoes` 库在初始化时直接 panic。隧道包的竞态检测放到 Linux 的 CI 上。
+- Windows 上能带 `-race` 的是 `agent`、`agentinstall`、`audit`、`clients`、`discover`、`pairing`、`protocol`、`qr`、`registry`、`sftpwire`、`shellrun`、`sshserver`、`tasks`、`winproc` 十四个包，连跑多轮通过（`shellrun` 的竞态构建有两次在 `go test` 的临时目录里还没打开就不见了，多半是杀毒软件；用 `go test -race -c` 构建到别处再直接运行，是通过的）。`tunnel`、`cli`、`client`、`mcp` 四个只能在 Linux 上做：竞态检测构建出的程序没有 Windows 清单，上游的 `wingoes` 库一发 HTTP 请求（包括对本地中继的延迟探测）就 panic——不只是隧道包，凡是会建隧道的包都是这样。这四个包在 Linux 上带 `-race` 通过（Linux 的工具链用 `go mod download golang.org/toolchain@…linux-amd64` 取进模块缓存后在 WSL 里直接运行）。
 - 竞态检测抓到并已修复的真实缺陷：
   - `winproc`：`Close` 与并发的 `Resize`/`Kill` 争用进程与终端句柄。句柄现在由一把锁保护，`Close` 先把句柄取走再关闭，并发调用看到的是“已关闭”而不是一个可能已被系统复用的句柄。
   - `internal/agent` 控制通道：校验令牌时用了一个随后被丢弃的缓冲读取器。令牌行与第一条请求若恰好一起到达，请求会落进那个缓冲区，服务端于是永远等不到，客户端等到超时。现在协议复用同一个缓冲读取器。
+  - `internal/cli`：连接的几条路径在各自的 goroutine 里往同一个 stderr 写 `-v` 诊断，赛跑输掉的那条在命令结束之后还在写（第 55 项）。诊断的出口现在一次只放一个写者。
+  - `internal/discover`：一轮探测里，套接字的目的地边算边启动，nonce 表被一个协程读的同时被另一个写（第 56 项）。现在先全部算完再启动。
 - 检测还抓到两处测试自身的问题（同一个缓冲区被两个流的拷贝协程并发写；假时钟变量未加锁），已改正。
 - 顺带修掉一个与竞态无关的缺陷：自动派生的客户端名曾取自 base64 指纹，其中的 `+` `/` 过不了名称校验，现改用公钥哈希的十六进制前缀。

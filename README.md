@@ -38,6 +38,7 @@ $ claude mcp add tailpaw -- tailpaw mcp
 
 - **执行**：`exec` 等待并在超时后移交；`start`/`tasks`/`output`/`write`/`kill` 管理后台任务；输出可按字节偏移续读，连接断了也不丢。
 - **文件**：`ls`、`cat`、`put`、`get`（SFTP），路径用设备自己的写法。
+- **标准的 SSH 服务端**：配对过的机器也能用系统自带的 `ssh`、`sftp`、`scp` 直接连设备，只到设备自身回环地址的端口转发。
 - **端口转发**：`forward`，把设备的回环服务映射到本地。
 - **交互终端**：`tailpaw ssh`；对 agent 提供分步驱动的终端任务。
 - **MCP**：23 个工具，stdio 传输，返回与 CLI `--json` 相同的结构。
@@ -63,4 +64,4 @@ $ scripts/build.sh v0.1.0                     # 发布构建：bin/tailpaw-{wind
 
 ## 状态
 
-功能里程碑 M0–M9 的实现与自动化测试已完成。还有几项需要在真实环境里由人验证，见 [docs/spikes.md](docs/spikes.md) 末尾「待实机验证」。
+功能里程碑 M0–M9 的实现与自动化测试已完成，并用发布件在 Windows 11 主机与 WSL2 Ubuntu 20.04 两套系统之间做了实机验收——局域网直连与内嵌中继隧道、发现与配对、后台任务、文件、终端、MCP、系统自带的 OpenSSH 客户端对接——数据与结论见 [docs/spikes.md](docs/spikes.md)。还需要人来做的验证——真实的 `tailpaw agent install`、两台物理机器断外网互连、跨网络经公网中继、systemd 用户单元、Windows 10、登录自启的会话里能否调试带界面的程序——见 spikes.md 的「待实机验证」一节。
