@@ -21,7 +21,7 @@ func newLocalCmds(st *state) []*cobra.Command {
 	return []*cobra.Command{
 		newDevicesCmd(st), newDiscoverCmd(st), newAddCmd(st), newRemoveCmd(st), newInfoCmd(st), newPingCmd(st),
 		newExecCmd(st), newStartCmd(st), newTasksCmd(st), newOutputCmd(st), newKillCmd(st),
-		newLsCmd(st), newCatCmd(st), newPutCmd(st), newGetCmd(st), newForwardCmd(st), newSSHCmd(st),
+		newLsCmd(st), newCatCmd(st), newPutCmd(st), newGetCmd(st), newForwardCmd(st), newSSHCmd(st), newMCPCmd(st),
 	}
 }
 

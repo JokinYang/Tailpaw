@@ -22,10 +22,14 @@ type PTYOptions struct {
 	// Shell is one of the device's shells; empty means its default.
 	Shell string
 	// Dir is the working directory. Empty means the agent's.
-	Dir  string
-	Env  map[string]string
-	Cols int // below 1 means 80
-	Rows int // below 1 means 24
+	Dir string
+	Env map[string]string
+	// Encoding is "system" (the device's own, the default) or "utf8", as
+	// for ExecOptions. It changes nothing when Command is empty: the shell
+	// decides its own encoding.
+	Encoding string
+	Cols     int // below 1 means 80
+	Rows     int // below 1 means 24
 	// Timeout ends the terminal once it has run this long. Zero means the
 	// device's default, which is an hour.
 	Timeout time.Duration
@@ -36,7 +40,7 @@ type PTYOptions struct {
 // PtyClose is called. Its id is the task id.
 func (s *Session) PtyOpen(ctx context.Context, o PTYOptions) (protocol.TaskStartResult, error) {
 	req := protocol.TaskStartRequest{
-		Command: o.Command, Shell: o.Shell, Dir: o.Dir, Env: o.Env, TTY: true,
+		Command: o.Command, Shell: o.Shell, Dir: o.Dir, Env: o.Env, Encoding: o.Encoding, TTY: true,
 		Cols: o.Cols, Rows: o.Rows, TimeoutS: seconds(o.Timeout),
 	}
 	if req.Env == nil {
