@@ -58,6 +58,8 @@ type ControlStatus struct {
 	SSHAddr string                `json:"ssh_addr,omitempty"`
 	HostKey string                `json:"host_key"`
 	Version string                `json:"version"`
+	// PID is the agent's process, for whoever has to end it by hand.
+	PID     int                   `json:"pid"`
 	Device  protocol.DeviceInfo   `json:"device"`
 	Clients []clients.Client      `json:"clients"`
 	Pairing clients.PairingStatus `json:"pairing"`
@@ -356,7 +358,7 @@ func (a *Agent) relayPorts() (derp, stun int) {
 // controlStatus describes the agent for its command line.
 func (a *Agent) controlStatus() ControlStatus {
 	st := ControlStatus{
-		Name: a.name, DataDir: a.cfg.DataDir, HostKey: a.HostKeyFingerprint(), Version: a.version(),
+		Name: a.name, DataDir: a.cfg.DataDir, HostKey: a.HostKeyFingerprint(), Version: a.version(), PID: os.Getpid(),
 		Device:  a.deviceInfo(sshserver.Access{}),
 		Clients: a.clients.List(), Pairing: a.clients.PairingStatus(),
 	}

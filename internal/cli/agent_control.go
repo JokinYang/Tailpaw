@@ -53,7 +53,7 @@ func newAgentPairCmd(st *state) *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !yes && !st.interactive() {
-				return failCmd(st, errors.New("there is nobody here to approve keys, since standard input is not a terminal; pass --yes to enroll every key with the code without approval"))
+				return failCmd(st, usageErr("there is nobody here to approve keys, since standard input is not a terminal; pass --yes to enroll every key with the code without approval"))
 			}
 			conn, done, err := st.control(dir.value)
 			if err != nil {

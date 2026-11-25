@@ -95,8 +95,13 @@ func loadRunOptions(dataDir string) (runOptions, error) {
 	return o, nil
 }
 
-// save remembers the options for the next start.
+// save remembers the options for the next start. It makes the data
+// directory if this is the device's first run, since the agent keeps its
+// identity there and reads the options back.
 func (o runOptions) save(dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return err

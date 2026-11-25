@@ -311,8 +311,10 @@ func newAgentDoctorCmd(st *state) *cobra.Command {
 			})); err != nil {
 				return err
 			}
-			// Something broken makes the exit status say so, for a script.
-			if worst == agentinstall.SeverityError {
+			// Something broken makes the exit status say so, for a script:
+			// with --json the call is what succeeded, and data.worst says
+			// what was found.
+			if worst == agentinstall.SeverityError && !st.json {
 				return ExitError{Code: 1}
 			}
 			return nil
