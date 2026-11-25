@@ -21,6 +21,8 @@ import (
 	"tailscale.com/net/netcheck"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
+
+	_ "tailpaw/internal/testenv" // the shells tests start leave the user's own alone
 )
 
 // Main is a TestMain body for a package whose tests create tunnels.

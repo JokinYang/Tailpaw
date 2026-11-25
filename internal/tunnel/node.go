@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -82,6 +81,12 @@ type NodeOptions struct {
 	RetryEvery  time.Duration
 	StartBudget time.Duration
 
+	// ForgetAfter and AnnounceWait replace peerForget and
+	// peerAnnounceWait, how long the servers keep a client node. Tests
+	// use them.
+	ForgetAfter  time.Duration
+	AnnounceWait time.Duration
+
 	// Logf receives diagnostics, which are many: the tunnel is a network
 	// stack. Nil discards them.
 	Logf logger.Logf
@@ -94,19 +99,22 @@ type NodeOptions struct {
 //
 // A server keeps one path per client node key, and every Tailpaw client is
 // a new node, so nothing here admits clients by node key: the pre-shared
-// key in every tunnel is what admits them.
+// key in every tunnel is what admits them. What a server keeps of each is
+// let go again some time after the client is done (see peers).
 type Node struct {
 	opts NodeOptions
 	id   *Identity
 	logf logger.Logf
 
-	mu     sync.Mutex
-	relay  *EmbeddedDERP
-	lan    *tailcat.Server
-	lanLn  net.Listener
-	wan    *tailcat.Server
-	wanLn  net.Listener
-	wanErr error // why the last attempt to start the public relay instance failed
+	mu       sync.Mutex
+	relay    *EmbeddedDERP
+	lan      *tailcat.Server
+	lanLn    net.Listener
+	lanPeers *peers
+	wan      *tailcat.Server
+	wanLn    net.Listener
+	wanPeers *peers
+	wanErr   error // why the last attempt to start the public relay instance failed
 
 	// wanChanged is closed and replaced whenever wanLn or wanErr changes,
 	// so that a waiter for the public relay listener looks again.
@@ -173,13 +181,8 @@ func (n *Node) startLAN() error {
 	if err != nil {
 		return err
 	}
-	k := n.id.Key()
-	srv := &tailcat.Server{
-		Key:          k.Private,
-		PresharedKey: k.Public.PresharedKey,
-		Region:       relay.Region(loopback), // over loopback, whatever the LAN address is
-		Logf:         n.logf,
-	}
+	// Over loopback, whatever the LAN address is.
+	srv, p := n.newServer(relay.Region(loopback), "the LAN tunnel")
 	if err := srv.Start(); err != nil {
 		relay.Close() //nolint:errcheck // undoing a failed start
 		return fmt.Errorf("tunnel: LAN tunnel: %w", err)
@@ -191,10 +194,32 @@ func (n *Node) startLAN() error {
 		return fmt.Errorf("tunnel: LAN tunnel: %w", err)
 	}
 	n.mu.Lock()
-	n.relay, n.lan, n.lanLn = relay, srv, ln
+	n.relay, n.lan, n.lanLn, n.lanPeers = relay, srv, p.listener(ln), p
 	n.mu.Unlock()
 	n.logf("tunnel: LAN relay on %s (STUN %d); LAN tunnel listening", relay.derpLn.Addr(), relay.STUNPort())
 	return nil
+}
+
+// newServer is the tailcat server of one relay instance, with the identity
+// and the pre-shared key, set to let go of its client nodes (see peers).
+func (n *Node) newServer(region *tailcfg.DERPRegion, name string) (*tailcat.Server, *peers) {
+	afterConnect, afterAnnounce := n.opts.ForgetAfter, n.opts.AnnounceWait
+	if afterConnect <= 0 {
+		afterConnect = peerForget
+	}
+	if afterAnnounce <= 0 {
+		afterAnnounce = peerAnnounceWait
+	}
+	k := n.id.Key()
+	srv := &tailcat.Server{
+		Key:          k.Private,
+		PresharedKey: k.Public.PresharedKey,
+		Region:       region,
+		Logf:         n.logf,
+	}
+	p := newPeers(srv, name, n.logf, afterConnect, afterAnnounce)
+	srv.AllowClient = p.admit
+	return srv, p
 }
 
 // serveWAN starts the public relay instance, and keeps trying until it is
@@ -223,13 +248,7 @@ func (n *Node) startWAN() error {
 		n.setWANFailed(err)
 		return err
 	}
-	k := n.id.Key()
-	srv := &tailcat.Server{
-		Key:          k.Private,
-		PresharedKey: k.Public.PresharedKey,
-		Region:       region,
-		Logf:         n.logf,
-	}
+	srv, p := n.newServer(region, "the public relay instance")
 	if err := srv.Start(); err != nil {
 		n.setWANFailed(err)
 		return err
@@ -249,7 +268,7 @@ func (n *Node) startWAN() error {
 		srv.Close() //nolint:errcheck
 		return n.ctx.Err()
 	}
-	n.wan, n.wanLn, n.wanErr = srv, ln, nil
+	n.wan, n.wanLn, n.wanPeers, n.wanErr = srv, p.listener(ln), p, nil
 	close(n.wanChanged)
 	n.wanChanged = make(chan struct{})
 	n.mu.Unlock()
@@ -267,12 +286,12 @@ func (n *Node) wanRegion(ctx context.Context) (*tailcfg.DERPRegion, error) {
 	}
 	dm := n.opts.DERPMap
 	if dm == nil {
-		cache := tailcat.DERPMapCache(fileMapCache{path: filepath.Join(n.opts.DataDir, DERPMapFile)})
-		if n.opts.DataDir == "" {
-			cache = nil // the process-wide in-memory cache
+		var cache tailcat.DERPMapCache
+		if n.opts.DataDir != "" {
+			cache = tailcat.DERPMapCache(fileMapCache{path: filepath.Join(n.opts.DataDir, DERPMapFile)})
 		}
 		var err error
-		dm, err = tailcat.FetchDERPMap(ctx, tailcat.DERPMapURL(n.opts.DERPMapURL), tailcat.ExpandForServer, cache)
+		dm, err = tailcat.FetchDERPMap(ctx, n.mapFetchOptions(cache)...)
 		if err != nil {
 			return nil, fmt.Errorf("fetching the relay map: %w", err)
 		}
@@ -302,6 +321,25 @@ func (n *Node) wanRegion(ctx context.Context) (*tailcfg.DERPRegion, error) {
 		return nil, err
 	}
 	return n.id.WANRegion(), nil
+}
+
+// mapFetchOptions is how the public relay map is asked for.
+//
+// Both of what is optional here has to be left out, not passed empty. A
+// URL of nothing is not "your own map" to tailcat but the address of
+// nothing, and a device started with nothing but the defaults, which name
+// no URL, could then never fetch a map, pick a region or come up through
+// the public relays at all. And a nil cache is an option of no type, which
+// tailcat refuses.
+func (n *Node) mapFetchOptions(cache tailcat.DERPMapCache) []any {
+	opts := []any{tailcat.ExpandForServer}
+	if cache != nil {
+		opts = append(opts, cache)
+	}
+	if n.opts.DERPMapURL != "" {
+		opts = append(opts, tailcat.DERPMapURL(n.opts.DERPMapURL))
+	}
+	return opts
 }
 
 // setWANFailed records why the public relay instance is not up, and wakes
@@ -455,12 +493,23 @@ func (n *Node) Close() error {
 		n.cancel()
 		n.mu.Lock()
 		relay, lan, lanLn, wan, wanLn := n.relay, n.lan, n.lanLn, n.wan, n.wanLn
+		lanPeers, wanPeers := n.lanPeers, n.wanPeers
 		n.relay, n.lan, n.lanLn, n.wan, n.wanLn = nil, nil, nil, nil, nil
+		n.lanPeers, n.wanPeers = nil, nil
 		// Replaced rather than only closed: a start that is still running
 		// records its failure after this, and closes this channel itself.
 		close(n.wanChanged)
 		n.wanChanged = make(chan struct{})
 		n.mu.Unlock()
+		// Before the servers: a node let go of now would be dropped from a
+		// server that is closing all the same, and with connections of it
+		// still open.
+		if lanPeers != nil {
+			lanPeers.stop()
+		}
+		if wanPeers != nil {
+			wanPeers.stop()
+		}
 		if lanLn != nil {
 			lanLn.Close() //nolint:errcheck // stopping
 		}
@@ -489,58 +538,3 @@ func randomRegion(dm *tailcfg.DERPMap) tailcfg.DERPRegionID {
 	}
 	return 0
 }
-
-// DERPMapFile is the relay map cache's name in the data directory.
-const DERPMapFile = "derpmap.json"
-
-// derpMapCacheFile is the file next to it holding the map's ETag.
-const derpMapETagFile = "derpmap.etag"
-
-// fileMapCache is tailcat.DERPMapCache on disk: the map as it was
-// fetched, and the server's ETag beside it. The map file's modification
-// time is when it was stored.
-type fileMapCache struct{ path string }
-
-func (c fileMapCache) Get(string) ([]byte, string, time.Time, bool) {
-	data, err := os.ReadFile(c.path)
-	if err != nil {
-		return nil, "", time.Time{}, false
-	}
-	info, err := os.Stat(c.path)
-	if err != nil {
-		return nil, "", time.Time{}, false
-	}
-	etag, _ := os.ReadFile(c.path[:len(c.path)-len(".json")] + ".etag")
-	return data, string(etag), info.ModTime(), true
-}
-
-func (c fileMapCache) Put(_ string, data []byte, etag string) error {
-	dir := filepath.Dir(c.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	etagPath := c.path[:len(c.path)-len(".json")] + ".etag"
-	return errors.Join(writeFileAtomic(c.path, data), writeFileAtomic(etagPath, []byte(etag)))
-}
-
-// writeFileAtomic replaces path with data through a temporary file in the
-// same directory, so that path holds either the old content or the new one.
-func writeFileAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // a no-op once the rename below succeeded
-	if _, err = tmp.Write(data); err == nil {
-		err = tmp.Close()
-	} else {
-		tmp.Close()
-	}
-	if err == nil {
-		err = os.Rename(tmpName, path)
-	}
-	return err
-}
-
-var _ tailcat.DERPMapCache = fileMapCache{}

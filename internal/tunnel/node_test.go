@@ -488,6 +488,102 @@ func TestNodeWithoutInternet(t *testing.T) {
 	}
 }
 
+// TestMapFetchOptions is about a device started with nothing but the
+// defaults, which name no relay map URL: it has to be asking tailcat for
+// tailcat's own map. Passing the empty URL along instead of leaving it out
+// had tailcat fetch a URL of nothing, so that no such device ever fetched
+// a map, picked a region or came up through the public relays.
+func TestMapFetchOptions(t *testing.T) {
+	n := &Node{opts: NodeOptions{}}
+	urlOption := func(opts []any) (string, bool) {
+		for _, o := range opts {
+			if u, ok := o.(tailcat.DERPMapURL); ok {
+				return string(u), true
+			}
+		}
+		return "", false
+	}
+	cache := fileMapCache{path: filepath.Join(t.TempDir(), DERPMapFile)}
+	opts := n.mapFetchOptions(cache)
+	if url, ok := urlOption(opts); ok {
+		t.Errorf("with no URL in the options, tailcat was given %q: it takes that as an address, not as its own", url)
+	}
+	if len(opts) != 2 {
+		t.Errorf("options = %+v, want the server mode and the cache", opts)
+	}
+	n.opts.DERPMapURL = "http://127.0.0.1:1/derpmap.json"
+	if url, ok := urlOption(n.mapFetchOptions(cache)); !ok || url != n.opts.DERPMapURL {
+		t.Errorf("a URL of one's own was not passed on: %q, %v", url, ok)
+	}
+	// Without a directory to keep it in there is no cache, and a nil one
+	// is not an option: tailcat refuses an option of no type.
+	for _, o := range n.mapFetchOptions(nil) {
+		if o == nil {
+			t.Error("a nil cache was passed as an option")
+		}
+	}
+}
+
+// TestNodeWithDefaultRelayMap is a device's first start with internet
+// access and nothing but the default options: no relay map URL, no region
+// yet. It fetches tailcat's own map, picks a region and keeps it, and comes
+// up through the public relays. It is opt-in, since it leaves the loopback.
+func TestNodeWithDefaultRelayMap(t *testing.T) {
+	if os.Getenv("TAILPAW_TEST_PUBLIC_DERP") == "" {
+		t.Skip("set TAILPAW_TEST_PUBLIC_DERP=1 to use Tailscale's public relays")
+	}
+	dir := t.TempDir()
+	id, err := LoadOrCreateIdentity(filepath.Join(dir, IdentityFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	n, err := Start(context.Background(), NodeOptions{
+		Identity: id, DataDir: dir, WAN: true,
+		RetryEvery: time.Second, StartBudget: 40 * time.Second,
+		Logf: testLogf(t, "node"),
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { n.Close() }) //nolint:errcheck
+
+	ctx, cancel := timeoutCtx(t, 90*time.Second)
+	defer cancel()
+	ln, err := n.ListenWAN(ctx)
+	if err != nil {
+		t.Fatalf("the public relay instance did not come up with the default options: %v (its last error: %v)", err, n.WANError())
+	}
+	defer ln.Close()
+	st := n.Status()
+	for !st.WANReady && ctx.Err() == nil {
+		time.Sleep(50 * time.Millisecond)
+		st = n.Status()
+	}
+	// The address is a credential, so only its length is logged.
+	t.Logf("up with the default options %v after Start: region %s, ready %v, address of %d bytes", time.Since(started).Round(time.Millisecond), regionCode(t, id), st.WANReady, len(st.WANAddr))
+	if st.WANAddr == "" || !st.WANReady || st.WANError != "" {
+		t.Errorf("Status = %+v", st)
+	}
+	// What it picked is kept, with the map it picked it from: the next
+	// start needs no internet for this.
+	if _, err := os.Stat(filepath.Join(dir, DERPMapFile)); err != nil {
+		t.Errorf("the relay map was not kept in %s: %v", dir, err)
+	}
+	kept, err := LoadOrCreateIdentity(filepath.Join(dir, IdentityFile))
+	if err != nil || kept.WANRegion() == nil || kept.WANRegion().RegionID != id.WANRegion().RegionID {
+		t.Errorf("the region was not kept in the identity: %v", err)
+	}
+}
+
+func regionCode(t *testing.T, id *Identity) string {
+	t.Helper()
+	if r := id.WANRegion(); r != nil {
+		return r.RegionCode
+	}
+	return "none"
+}
+
 // TestNodePicksRegion is a device's first start with internet access: it
 // has no region yet and takes the one the options name from the relay
 // map, then keeps it.
@@ -669,8 +765,11 @@ func TestRelayMapCache(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dataDir, DERPMapFile)); err != nil {
 		t.Fatalf("the relay map was not cached: %v", err)
 	}
-	if etag, _ := os.ReadFile(filepath.Join(dataDir, derpMapETagFile)); string(etag) != "\"v1\"" {
-		t.Errorf("cached ETag = %q", etag)
+	// What is kept beside the map says which server it came from.
+	raw, _ := os.ReadFile(filepath.Join(dataDir, derpMapETagFile))
+	var rec mapCacheRecord
+	if json.Unmarshal(raw, &rec) != nil || rec.URL != server.URL || rec.ETag != "\"v1\"" {
+		t.Errorf("kept beside the cached map: %s, want the URL %q and the ETag \"v1\"", raw, server.URL)
 	}
 
 	// The next start, by a device that still has no region, with the map
@@ -687,6 +786,67 @@ func TestRelayMapCache(t *testing.T) {
 	}
 	if addr, err := id2.WANAddr(); err != nil || addr == "" {
 		t.Errorf("the second device has no public address: %v", err)
+	}
+}
+
+// TestRelayMapCacheIsPerURL: tailcat asks the cache per URL, so the map of
+// one map server is no answer for another. The cache kept one file for
+// every URL, and a device with a relay map of its own, starting on a data
+// directory that held the public server's, was served through the public
+// relays for as long as that map was fresh.
+func TestRelayMapCacheIsPerURL(t *testing.T) {
+	const own = "http://127.0.0.1:1/relay-of-my-own.json"
+	marshal := func(dm *tailcfg.DERPMap) []byte {
+		data, err := json.Marshal(dm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	publicJSON := marshal(&tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		1: {RegionID: 1, RegionCode: "public-1"}}})
+	ownJSON := marshal(&tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		2: {RegionID: 2, RegionCode: "own-2"}}})
+	cache := fileMapCache{path: filepath.Join(t.TempDir(), DERPMapFile)}
+
+	// A map cached for the public server is that server's alone.
+	if err := cache.Put(tailcat.DefaultDERPMapURL, publicJSON, `"public-v1"`); err != nil {
+		t.Fatal(err)
+	}
+	if data, etag, _, ok := cache.Get(tailcat.DefaultDERPMapURL); !ok || string(data) != string(publicJSON) || etag != `"public-v1"` {
+		t.Fatalf("the map cached for the public server is not read back for it: ok %v, etag %q", ok, etag)
+	}
+	if _, _, _, ok := cache.Get(own); ok {
+		t.Fatal("the map of the public server was handed out for a URL of one's own")
+	}
+	// Through tailcat itself: asked for a map of one's own with the server
+	// gone, the public map is not passed off as it.
+	n := &Node{opts: NodeOptions{DERPMapURL: own}}
+	if got, err := tailcat.FetchDERPMap(context.Background(), n.mapFetchOptions(cache)...); err == nil {
+		t.Fatalf("a fetch for a relay of one's own came back with another server's map: %+v", got)
+	}
+
+	// A map of one's own is read back for its URL. There is room for one
+	// map, and the public one's gave way to it.
+	if err := cache.Put(own, ownJSON, `"own-v1"`); err != nil {
+		t.Fatal(err)
+	}
+	if data, etag, _, ok := cache.Get(own); !ok || string(data) != string(ownJSON) || etag != `"own-v1"` {
+		t.Fatalf("the map cached for a relay of one's own is not read back for it: ok %v, etag %q", ok, etag)
+	}
+	if _, _, _, ok := cache.Get(tailcat.DefaultDERPMapURL); ok {
+		t.Fatal("a map of one's own was handed out for the public server's URL")
+	}
+
+	// A record from before the URL was kept with it says whose map it is
+	// beside: it is no one's.
+	if err := os.WriteFile(cache.recordPath(), []byte(`"v1"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, url := range []string{own, tailcat.DefaultDERPMapURL} {
+		if _, _, _, ok := cache.Get(url); ok {
+			t.Errorf("a map whose URL was never kept was handed out for %s", url)
+		}
 	}
 }
 
