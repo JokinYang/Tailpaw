@@ -294,9 +294,25 @@ func (r *Registry) Touch(name string, upd Update) error {
 // NoteLAN records LAN addresses the device was heard from, without that
 // counting as a contact: a discovery announce says where the device is,
 // not that it admitted this tool. The addresses go to the front of
-// LANIPs, the first one first. It fails with ErrNotFound when the device
-// is not in the registry.
+// LANIPs, the first one first, ahead of what was only reported. It fails
+// with ErrNotFound when the device is not in the registry.
 func (r *Registry) NoteLAN(name string, ips ...string) error {
+	return r.addLAN(name, ips, true)
+}
+
+// MergeLAN records LAN addresses the device reported as its own, without
+// that counting as a contact. They go behind the addresses already known:
+// a device lists every adapter it has, and where it was actually heard or
+// reached says more than where it believes it could be. It fails with
+// ErrNotFound when the device is not in the registry.
+func (r *Registry) MergeLAN(name string, ips ...string) error {
+	return r.addLAN(name, ips, false)
+}
+
+// addLAN is NoteLAN and MergeLAN: with front, each address goes to the
+// front of LANIPs, the first one first; without, each goes to the back
+// unless it is known.
+func (r *Registry) addLAN(name string, ips []string, front bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	i := r.index(name)
@@ -305,12 +321,22 @@ func (r *Registry) NoteLAN(name string, ips ...string) error {
 	}
 	d := &r.list[i]
 	before := slices.Clone(d.LANIPs)
-	// Each address goes to the front, so the last one is noted first.
-	for i := len(ips) - 1; i >= 0; i-- {
-		if net.ParseIP(ips[i]) == nil {
-			continue
+	if front {
+		for i := len(ips) - 1; i >= 0; i-- {
+			if net.ParseIP(ips[i]) == nil {
+				continue
+			}
+			d.LANIPs = pushLANIP(d.LANIPs, ips[i])
 		}
-		d.LANIPs = pushLANIP(d.LANIPs, ips[i])
+	} else {
+		for _, ip := range ips {
+			if net.ParseIP(ip) == nil || slices.Contains(d.LANIPs, ip) {
+				continue
+			}
+			if len(d.LANIPs) < maxLANIPs {
+				d.LANIPs = append(slices.Clone(d.LANIPs), ip)
+			}
+		}
 	}
 	if slices.Equal(before, d.LANIPs) {
 		return nil // nothing to write

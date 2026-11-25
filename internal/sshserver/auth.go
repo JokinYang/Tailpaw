@@ -155,7 +155,18 @@ func (s *Server) connStarted(ctx gliderssh.Context, conn net.Conn) net.Conn {
 // record.
 func (s *Server) connFailed(conn net.Conn, err error) {
 	var authErr gossh.ServerAuthError
-	ev := audit.Event{Type: "auth", Outcome: "failed", Remote: conn.RemoteAddr().String()}
+	// A connection that failed its handshake is closed by the time this
+	// runs, and one that came through a tunnel then no longer knows its
+	// address: the nil would take the whole agent down, at any stranger's
+	// request.
+	var remote net.Addr
+	if conn != nil {
+		remote = conn.RemoteAddr()
+	}
+	ev := audit.Event{Type: "auth", Outcome: "failed"}
+	if remote != nil {
+		ev.Remote = remote.String()
+	}
 	if errors.As(err, &authErr) {
 		ev.Detail = "authentication failed"
 	} else {
@@ -164,8 +175,6 @@ func (s *Server) connFailed(conn net.Conn, err error) {
 	s.log(ev)
 }
 
-// publicKeyAuth decides whether a public key may authenticate.
-//
 // The callback also runs when a client merely asks whether a key would be
 // acceptable, before signing anything, so nothing may be enrolled here: an
 // unknown key is admitted provisionally and enrolled only when it goes on
@@ -256,10 +265,25 @@ func (s *Server) resolve(ctx gliderssh.Context) (authLevel, string) {
 		s.markFullLocked(ctx, c)
 		return authFull, c.Name
 	}
-	// Another connection may have paired in the meantime; then this one is
-	// no longer welcome.
+	firstDay := s.opts.Clients.Unpaired()
 	if !s.opts.Clients.EnrollmentOpen() {
 		return authNone, ""
+	}
+	if !firstDay {
+		// Past the device's first day, the pairing string alone is no
+		// longer enough: whoever holds it asks, and the device says yes
+		// or no, as it does for a key with the pairing code over the LAN.
+		// Without that, every open pairing window would be a way back in
+		// for a client that was revoked, since it keeps the string.
+		req := clients.EnrollRequest{Name: ctx.User(), Fingerprint: gossh.FingerprintSHA256(key), PublicKey: key}
+		if addr := ctx.RemoteAddr(); addr != nil {
+			req.Remote = addr.String()
+		}
+		if s.opts.ApproveEnroll == nil || !s.opts.ApproveEnroll(req) {
+			s.log(audit.Event{Type: "enroll", Outcome: "denied", Origin: originOf(ctx).String(),
+				Remote: req.Remote, User: ctx.User(), Key: req.Fingerprint, Detail: "not approved on the device"})
+			return authNone, ""
+		}
 	}
 	c, err := s.opts.Clients.Add(key, ctx.User(), "tunnel")
 	if err != nil {

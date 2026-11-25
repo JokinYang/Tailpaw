@@ -39,9 +39,15 @@ const drainGrace = 2 * time.Second
 // A session that is not allowed is accepted and then ends with a message on
 // stderr and a failing exit status, which every client understands; a
 // request refused without a word leaves some client libraries waiting.
+// The message is how the client learns why: it reads it when the session
+// ends before it could do anything.
 func (s *Server) handleSession(sess gliderssh.Session) {
 	lvl, client := s.resolve(sess.Context())
 	switch {
+	case lvl == authNone:
+		// A key that was not enrolled on the spot, which on this device
+		// past its first day takes the device's approval.
+		s.refuse(sess, client, "the device refused this key: it is not enrolled, and was not approved")
 	case sess.RawCommand() == "":
 		s.refuse(sess, client, "interactive shells are not available yet; run a command instead")
 	case lvl != authFull:
@@ -57,6 +63,14 @@ func (s *Server) handleSession(sess gliderssh.Session) {
 // request refused without an explanation.
 func (s *Server) serveSubsystem(sess gliderssh.Session, name string) {
 	lvl, client := s.resolve(sess.Context())
+	if lvl == authNone && name != "" {
+		// The connection got through the handshake with a key the device
+		// was going to decide about, and decided against: say so here,
+		// where the client reads it, rather than ending the session
+		// without a word.
+		s.refuse(sess, client, "the device refused this key: it is not enrolled, and was not approved")
+		return
+	}
 	switch name {
 	case "sftp":
 		if lvl != authFull {

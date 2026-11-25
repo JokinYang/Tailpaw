@@ -35,13 +35,50 @@ type ExecOptions struct {
 	InlineBytes int
 }
 
-// ExecResult is what Exec returns. Output is set only when the command
-// finished within the wait.
+// defaultExecWait is how long Exec waits for a command when not told.
+const defaultExecWait = 10 * time.Second
+
+// OutcomeHandoff is ExecResult.Outcome for a command that was handed off.
+const OutcomeHandoff = "handoff"
+
+// ExecResult is what Exec returns, shaped for a program to act on: an AI
+// agent reads it and decides what to do next.
 type ExecResult struct {
-	Task   protocol.TaskInfo      `json:"task"`
-	Output *protocol.InlineOutput `json:"output,omitempty"`
-	Stdout Decoded                `json:"stdout"`
-	Stderr Decoded                `json:"stderr"`
+	// Outcome is one of the protocol's Outcome values once the command
+	// has finished (success, error, timeout, killed), and OutcomeHandoff
+	// while it runs on.
+	Outcome string `json:"outcome"`
+	// Handoff says the command did not finish within the wait. It keeps
+	// running on the device, unattended: nothing is killed and nothing is
+	// started again. Follow it with TaskOutput from StdoutNext and
+	// StderrNext, and end it with TaskKill.
+	Handoff bool `json:"handoff"`
+	// TaskID names the task the command is, to follow, list or end it by.
+	TaskID string `json:"task_id,omitempty"`
+	// ExitCode is the command's own: nil until it has exited, and after a
+	// timeout or a kill.
+	ExitCode *int `json:"exit_code,omitempty"`
+	// DurationMS is how long the command ran, until it finished or until
+	// the wait ended.
+	DurationMS int64 `json:"duration_ms"`
+	// Stdout and Stderr are what the command wrote, as text. Each names
+	// the encoding it took: "utf-8", "gb18030" or "mixed".
+	Stdout Decoded `json:"stdout"`
+	Stderr Decoded `json:"stderr"`
+	// Truncated says the text is not all the command wrote: only the head
+	// and the tail of a stream were kept. The rest is still on the device,
+	// to read with TaskOutput.
+	Truncated bool `json:"truncated"`
+	TimedOut  bool `json:"timed_out"`
+	// StdoutNext and StderrNext are the byte offsets after the text shown,
+	// where the next read of each stream goes on.
+	StdoutNext int64 `json:"stdout_next"`
+	StderrNext int64 `json:"stderr_next"`
+	// Task is the device's own record of the task: its state, times and
+	// byte counts.
+	Task protocol.TaskInfo `json:"task"`
+	// Raw is the output as the device produced it, before decoding.
+	Raw *protocol.InlineOutput `json:"-"`
 }
 
 // Info describes the device as it is now, and brings what is known about
@@ -65,8 +102,8 @@ func (s *Session) Info(ctx context.Context) (protocol.DeviceInfo, error) {
 	s.mu.Unlock()
 	// The registry is a cache of what the device says; failing to write
 	// it is not a reason to fail the call.
-	_ = s.client.reg.Touch(d.Name, upd)               //nolint:errcheck
-	_ = s.client.reg.NoteLAN(d.Name, info.LAN.IPs...) //nolint:errcheck
+	_ = s.client.reg.Touch(d.Name, upd)                //nolint:errcheck
+	_ = s.client.reg.MergeLAN(d.Name, info.LAN.IPs...) //nolint:errcheck
 	return info, nil
 }
 
@@ -84,31 +121,76 @@ func nonZero(v, fallback int) int {
 	return fallback
 }
 
-// Exec runs a command and waits for it to finish. One still running when
-// the wait ends is handed off: it comes back with StatusRunning and keeps
-// running on the device, to be followed with TaskGet and TaskOutput.
+// Exec runs a command and waits up to opts.Wait for it to finish. One
+// still running then is handed off: it comes back with Handoff set and
+// what it wrote so far, and keeps running on the device, unattended, to
+// be followed with TaskOutput and ended with TaskKill.
 func (s *Session) Exec(ctx context.Context, command string, opts ExecOptions) (ExecResult, error) {
-	req := protocol.TaskStartRequest{
-		Command: command, Shell: opts.Shell, Dir: opts.Dir, Env: opts.Env, Encoding: opts.Encoding,
-		TimeoutS: seconds(opts.Timeout), InlineBytes: opts.InlineBytes,
-	}
 	wait := opts.Wait
 	if wait <= 0 {
-		wait = 10 * time.Second
+		wait = defaultExecWait
 	}
-	req.WaitS = wait.Seconds()
-	if opts.Env == nil {
+	req := protocol.TaskStartRequest{
+		Command: command, Shell: opts.Shell, Dir: opts.Dir, Env: opts.Env, Encoding: opts.Encoding,
+		TimeoutS: seconds(opts.Timeout), InlineBytes: opts.InlineBytes, WaitS: wait.Seconds(),
+	}
+	if req.Env == nil {
 		req.Env = map[string]string{}
 	}
 	var res protocol.TaskStartResult
 	if err := s.call(ctx, protocol.MethodTaskStart, req, &res); err != nil {
 		return ExecResult{}, err
 	}
-	out := ExecResult{Task: res.Task}
-	if res.Output != nil {
-		out.Output = res.Output
-		out.Stdout = Decode(res.Output.Stdout.Data)
-		out.Stderr = Decode(res.Output.Stderr.Data)
+	if res.Task.Status == protocol.StatusFinished {
+		return execResult(res.Task, res.Output), nil
+	}
+	// Handed off: bring back what there is so far, so that the caller has
+	// it in this round trip and knows where to read on.
+	soFar, err := s.inlineSoFar(ctx, res.Task.ID, opts.InlineBytes)
+	if err != nil {
+		return execResult(res.Task, nil), nil // the task is started; its output can be read later
+	}
+	return execResult(res.Task, &soFar), nil
+}
+
+// execResult shapes a task's state and output for the caller.
+func execResult(task protocol.TaskInfo, out *protocol.InlineOutput) ExecResult {
+	res := ExecResult{
+		Outcome: task.Outcome, TaskID: task.ID, ExitCode: task.ExitCode, TimedOut: task.TimedOut, Task: task,
+		Stdout: Decoded{Encoding: "utf-8"}, Stderr: Decoded{Encoding: "utf-8"},
+	}
+	if task.Status != protocol.StatusFinished {
+		res.Outcome, res.Handoff = OutcomeHandoff, true
+	}
+	end := time.Now()
+	if task.Status == protocol.StatusFinished && !task.FinishedAt.IsZero() {
+		end = task.FinishedAt
+	}
+	if !task.StartedAt.IsZero() && end.After(task.StartedAt) {
+		res.DurationMS = end.Sub(task.StartedAt).Milliseconds()
+	}
+	if out != nil {
+		res.Raw = out
+		res.Stdout, res.Stderr = Decode(out.Stdout.Data), Decode(out.Stderr.Data)
+		res.StdoutNext, res.StderrNext = out.Stdout.Total, out.Stderr.Total
+		res.Truncated = out.Stdout.Truncated || out.Stderr.Truncated
+	}
+	return res
+}
+
+// inlineSoFar is a running task's output so far, in the shape of an inline
+// result.
+func (s *Session) inlineSoFar(ctx context.Context, id string, inlineBytes int) (protocol.InlineOutput, error) {
+	var out protocol.InlineOutput
+	for _, st := range []struct {
+		stream string
+		into   *protocol.Truncated
+	}{{protocol.StreamStdout, &out.Stdout}, {protocol.StreamStderr, &out.Stderr}} {
+		c, err := s.TaskOutput(ctx, id, st.stream, 0, inlineBytes, 0)
+		if err != nil {
+			return out, err
+		}
+		st.into.Data, st.into.Total = c.Data, c.Next
 	}
 	return out, nil
 }

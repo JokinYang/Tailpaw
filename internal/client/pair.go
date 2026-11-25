@@ -76,6 +76,9 @@ func (c *Client) Discover(ctx context.Context) ([]Discovered, error) {
 		d := Discovered{Result: r}
 		if reg, ok := c.reg.ByID(r.Device.ID); ok {
 			d.PairedAs = reg.Name
+			// A paired device was heard at an address: the next connection
+			// looks for it there too.
+			c.hear(reg, []discover.Result{r})
 		}
 		out = append(out, d)
 	}

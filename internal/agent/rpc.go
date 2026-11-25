@@ -141,9 +141,17 @@ func (a *Agent) taskOutput(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
-	waitCtx, cancel := a.wait(ctx, req.WaitS)
-	defer cancel()
-	c, _ := task.WaitOutput(waitCtx, st, req.Offset) // a wait that ends is not an error
+	var c tasks.Chunk
+	if req.WaitS <= 0 {
+		// No waiting asked for: answer with what is there, even if that
+		// is nothing. A stream that has yet to produce a byte would
+		// otherwise hold the request until the task ends.
+		c = task.Read(st, req.Offset, 0)
+	} else {
+		waitCtx, cancel := a.wait(ctx, req.WaitS)
+		defer cancel()
+		c, _ = task.WaitOutput(waitCtx, st, req.Offset) // a wait that ends is not an error
+	}
 	max := req.MaxBytes
 	if max <= 0 || int64(max) > maxOutputBytes {
 		max = maxOutputBytes

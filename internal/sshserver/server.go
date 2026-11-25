@@ -4,10 +4,13 @@
 //
 // The path a connection arrives on decides what it may do before it has
 // authenticated. Through a tunnel, reaching the server at all proves the
-// client holds the pairing string, so an unknown key is enrolled the first
-// time it opens a session, until someone has paired. Over the LAN nothing
-// is proven, so only an enrolled key gets in, apart from a pairing code
-// that buys a restricted session.
+// client holds the pairing string, so on a device's first day an unknown
+// key is enrolled the first time it opens a session. From then on the
+// string is only leave to ask: while a pairing window is open, an unknown
+// key is enrolled if the device approves it (Options.ApproveEnroll), and
+// never outside a window. Over the LAN nothing is proven, so only an
+// enrolled key gets in, apart from a pairing code that buys a restricted
+// session.
 //
 // Once in, a session can run a command, use SFTP, forward to the device's
 // own loopback services, and talk to the "tailpaw" subsystem.
@@ -77,6 +80,14 @@ type Options struct {
 	// PeerKey names the tunnel node a connection came through, for the
 	// audit trail. Nil records no node key.
 	PeerKey func(net.Conn) (nodeKey string, ok bool)
+	// ApproveEnroll decides whether a key that is not enrolled may enroll
+	// through a tunnel while a pairing window is open. The key reached the
+	// device with the pairing string, but past the device's first day that
+	// alone is not enough: the device says yes or no, as it does for a key
+	// with the pairing code over the LAN. It may block while someone is
+	// asked. Nil refuses every such key. A device on its first day is not
+	// asked; its first key is enrolled without ceremony.
+	ApproveEnroll func(req clients.EnrollRequest) bool
 	// HandshakeTimeout bounds the time to complete the SSH handshake,
 	// authentication included. Zero means 15 seconds.
 	HandshakeTimeout time.Duration

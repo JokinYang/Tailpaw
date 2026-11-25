@@ -3,7 +3,6 @@ package discover
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -72,7 +71,7 @@ func testDevice(id string) Device {
 		DERP:     47475,
 		STUN:     47475,
 		DERPCert: "sha256-raw:" + strings.Repeat("ab", 32),
-		HK:       "SHA256:" + base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)),
+		HK:       testHostKey,
 		LANMode:  LANModeBoth,
 	}
 }

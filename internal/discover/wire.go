@@ -246,16 +246,20 @@ func (d *Device) validate() error {
 	return nil
 }
 
-// validHostKeyFP reports whether s is what ssh.FingerprintSHA256 prints:
-// "SHA256:" followed by the unpadded base64url of a SHA-256 sum.
+// validHostKeyFP reports whether s is what ssh.FingerprintSHA256 prints and
+// ssh-keygen shows: "SHA256:" followed by the standard base64 of a SHA-256
+// sum without its padding, 43 characters that may include "+" and "/".
 func validHostKeyFP(s string) bool {
 	enc, ok := strings.CutPrefix(s, "SHA256:")
-	if !ok {
+	if !ok || len(enc) != hostKeyFPLen {
 		return false
 	}
-	sum, err := base64.RawURLEncoding.DecodeString(enc)
+	sum, err := base64.StdEncoding.DecodeString(enc + "=")
 	return err == nil && len(sum) == sha256.Size
 }
+
+// hostKeyFPLen is the length of a SHA-256 sum in unpadded base64.
+const hostKeyFPLen = (sha256.Size*8 + 5) / 6
 
 func putHeader(b []byte, t PacketType) {
 	copy(b, magic)

@@ -118,6 +118,10 @@ type ControlClientsResult struct {
 type ControlRevokeRequest struct {
 	Name        string `json:"name"`
 	Fingerprint string `json:"fingerprint"`
+	// All forgets every client, and the device's memory of having been
+	// paired: the next key to arrive through a tunnel is enrolled, as on a
+	// device's first day. It is for a device whose clients were all lost.
+	All bool `json:"all"`
 }
 
 // ControlRevokeResult is what agent.revoke returns.
@@ -352,6 +356,17 @@ func (a *Agent) controlStatus() ControlStatus {
 
 // controlRevoke forgets a client, by name or by fingerprint.
 func (a *Agent) controlRevoke(req ControlRevokeRequest) (any, error) {
+	if req.All {
+		before := a.clients.List()
+		if err := a.clients.Reset(); err != nil {
+			return nil, protocol.NewError(protocol.CodeInternalError, "%v", err)
+		}
+		for _, c := range before {
+			a.audit.Log(audit.Event{Type: "enroll", Outcome: "revoked", Client: c.Name, Key: c.Fingerprint, Detail: "revoked with every other client by the device's user; the device starts over"}) //nolint:errcheck
+		}
+		a.audit.Log(audit.Event{Type: "enroll", Outcome: "ok", Detail: "pairing reset by the device's user: the next key through a tunnel is enrolled"}) //nolint:errcheck
+		return ControlRevokeResult{Revoked: len(before) > 0}, nil
+	}
 	var fp string
 	switch {
 	case req.Fingerprint != "":

@@ -196,7 +196,12 @@ func New(cfg Config) (*Agent, error) {
 		// Which node asked is the one thing a tunnel connection says about
 		// itself; it goes to the audit trail.
 		PeerKey: a.peerKey,
-		Logf:    logf,
+		// A key that arrives through a tunnel with the pairing string but
+		// without a place on the device is enrolled only on the device's
+		// say-so: its console confirms the key, or the window was opened
+		// to approve every key that comes with the string.
+		ApproveEnroll: a.approveEnroll,
+		Logf:          logf,
 	})
 	if err != nil {
 		return nil, err
@@ -214,6 +219,15 @@ func (a *Agent) peerKey(c net.Conn) (string, bool) {
 		return "", false
 	}
 	return node.PeerKey(c)
+}
+
+// approveEnroll asks whoever decides on the device about a key that wants
+// to enroll through a tunnel. The caller is an SSH connection waiting for
+// its first session, so the answer comes within a bounded time.
+func (a *Agent) approveEnroll(req clients.EnrollRequest) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), enrollConfirmTimeout)
+	defer cancel()
+	return a.clients.DecideEnroll(ctx, req) == clients.EnrollApproved
 }
 
 func (a *Agent) version() string {
@@ -615,8 +629,11 @@ func hostname() string {
 	return h
 }
 
-// lanIPs lists this machine's IPv4 addresses that are not loopback, in a
-// stable order.
+// lanIPs lists this machine's IPv4 addresses that another machine could
+// reach it at, in a stable order: not loopback, and not link-local. A
+// link-local address (169.254.0.0/16) is what an adapter with no network
+// assigns itself; a machine with many virtual adapters has many, and a
+// client that tried them would spend its whole budget on timeouts.
 func lanIPs() []string {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -625,7 +642,7 @@ func lanIPs() []string {
 	var out []string
 	for _, a := range addrs {
 		ipn, ok := a.(*net.IPNet)
-		if !ok || ipn.IP.IsLoopback() || ipn.IP.To4() == nil {
+		if !ok || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() || ipn.IP.To4() == nil {
 			continue
 		}
 		out = append(out, ipn.IP.String())

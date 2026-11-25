@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -219,6 +220,21 @@ func (c *Client) Fingerprint() string {
 	return ssh.FingerprintSHA256(c.key.PublicKey())
 }
 
+// Name is what a device calls this tool when it enrolls the key without
+// being told a name: this computer's name, made fit for one.
+func (c *Client) Name() string { return c.localName() }
+
+// StoreDevice adds a device to the registry, or replaces what is known
+// about one of that name. It does not contact the device. AddDevice is
+// this for a pairing string; a caller that learned a device's details in
+// another way, such as where it is on the LAN, uses this.
+func (c *Client) StoreDevice(d registry.Device) error {
+	if err := c.reg.Put(d); err != nil {
+		return failWith(err, ErrInvalid, "saving the device: %v", err)
+	}
+	return nil
+}
+
 // localName is what the device calls this tool when it enrolls the key
 // without being told a name: this computer's name, made fit for one.
 func (c *Client) localName() string {
@@ -366,7 +382,9 @@ func (c *Client) Connect(ctx context.Context, name string, opt ConnectOptions) (
 	if s == nil && ctx.Err() != nil {
 		return nil, AsError(ctx.Err()) // the caller gave up; the device is not to blame
 	}
-	if s == nil && mayProbe {
+	if s == nil && mayProbe && !answered(last) {
+		// Silence is the only reason to look for the device elsewhere: a
+		// device that answered, with a refusal, has said all it will.
 		if probe == nil {
 			probe = c.startProbe(ctx, d)
 		}
@@ -561,6 +579,16 @@ func (r route) display() string {
 	return r.addr
 }
 
+// answered reports whether err is a device answering rather than staying
+// silent: its refusal, or a protocol it does not speak.
+func answered(err error) bool {
+	switch AsError(err).Code {
+	case ErrHostKeyMismatch, ErrAuthFailed, ErrUnsupported, ErrRemote, ErrInvalid:
+		return true
+	}
+	return false
+}
+
 // moreTelling says whether err explains more than best does.
 func moreTelling(err, best error) bool { return telling(err) > telling(best) }
 
@@ -613,6 +641,12 @@ func (c *Client) connectOne(ctx context.Context, d registry.Device, rt route) (*
 	s.tunnel, s.rtt = tc, time.Since(started)
 	_ = c.reg.Touch(d.Name, registry.Update{Path: rt.path, RTT: s.rtt, LANIP: rt.lanIP}) //nolint:errcheck // the registry is a cache
 	c.logf("client: %s reached over %s in %v", d.Name, rt.path, s.rtt.Round(time.Millisecond))
+	// What the device says about itself keeps the registry current: where
+	// it is on its LAN, what relay it embeds, and its public address once
+	// it has one. A device that cannot say is still reached.
+	infoCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _ = s.Info(infoCtx) //nolint:errcheck // healing the registry is best effort
 	return s, nil
 }
 
@@ -670,6 +704,22 @@ func (c *Client) handshake(ctx context.Context, conn net.Conn, d registry.Device
 	if err != nil {
 		return refuse(err, ErrRemote, "the tailpaw subsystem: %v", err)
 	}
+	// A session the device refuses ends at once with the reason on its
+	// stderr. It is read from here on, so that a ping left without an
+	// answer can say why rather than that the device went silent.
+	refusal := make(chan string, 1)
+	go func() {
+		stderr, err := sess.StderrPipe()
+		if err != nil {
+			close(refusal)
+			return
+		}
+		text, _ := io.ReadAll(stderr)
+		if msg := strings.TrimSpace(string(text)); msg != "" {
+			refusal <- msg
+		}
+		close(refusal)
+	}()
 	s := &Session{
 		client: c, device: d, ssh: sclient,
 		rpc:  protocol.NewConn(channel, protocol.WithLogf(c.logf)),
@@ -677,11 +727,14 @@ func (c *Client) handshake(ctx context.Context, conn net.Conn, d registry.Device
 	}
 	go func() {
 		sclient.Wait() // returns once the connection has ended
-		close(s.done)
+		s.end()
 	}()
 	var pong protocol.PingResult
 	if err := s.rpc.Call(ctx, protocol.MethodPing, protocol.PingRequest{}, &pong); err != nil {
 		s.Close()
+		if why := c.whyRefused(ctx, refusal); why != nil {
+			return nil, why
+		}
 		return nil, failWith(err, ErrUnreachable, "%s did not answer the ping over %s: %v", d.Name, rt.path, err)
 	}
 	if pong.Protocol != protocol.Version {
@@ -689,6 +742,37 @@ func (c *Client) handshake(ctx context.Context, conn net.Conn, d registry.Device
 		return nil, fail(ErrUnsupported, "%s speaks protocol version %d, this tool speaks %d", d.Name, pong.Protocol, protocol.Version)
 	}
 	return s, nil
+}
+
+// refusalWait is how long a failed ping waits for the device to say why
+// it ended the session: the reason is sent before the session closes, so
+// it is there at once when there is one.
+const refusalWait = 2 * time.Second
+
+// whyRefused is the device's reason for ending the session, as an Error,
+// when it gave one.
+func (c *Client) whyRefused(ctx context.Context, refusal <-chan string) error {
+	timer := time.NewTimer(refusalWait)
+	defer timer.Stop()
+	var msg string
+	select {
+	case m, ok := <-refusal:
+		if !ok {
+			return nil
+		}
+		msg = m
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return nil
+	}
+	msg = strings.TrimPrefix(msg, "tailpaw: ")
+	if strings.Contains(msg, "refused this key") || strings.Contains(msg, "pairing code") {
+		e := fail(ErrAuthFailed, "%s", msg)
+		e.Hint = fmt.Sprintf("to let this tool in, run `tailpaw agent pair` on the device and approve the key it shows; this tool's key is %s", c.Fingerprint())
+		return e
+	}
+	return fail(ErrRemote, "%s", msg)
 }
 
 // classifyHandshake turns an SSH handshake failure into the client's codes.
@@ -769,6 +853,7 @@ type Session struct {
 	done chan struct{}
 
 	closeOnce sync.Once
+	doneOnce  sync.Once
 	mu        sync.Mutex // guards sftp and device
 	sftp      *sftp.Client
 }
@@ -799,8 +884,16 @@ func (s *Session) Alive() bool {
 // Done returns a channel that is closed once the connection has ended.
 func (s *Session) Done() <-chan struct{} { return s.done }
 
+// end marks the session ended, by whichever side noticed first: Close
+// calls it before it touches anything, so that a session never counts as
+// alive once it is being closed.
+func (s *Session) end() {
+	s.doneOnce.Do(func() { close(s.done) })
+}
+
 // Close ends the session. It is safe to call more than once.
 func (s *Session) Close() {
+	s.end()
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		sf := s.sftp

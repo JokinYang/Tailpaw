@@ -66,6 +66,10 @@ type Client struct {
 type fileFormat struct {
 	Version int      `json:"version"`
 	Clients []Client `json:"clients"`
+	// Paired says a client has enrolled at some time. It outlives the
+	// clients: forgetting the last of them does not take the device back
+	// to its first day.
+	Paired bool `json:"paired,omitempty"`
 }
 
 // Store holds the enrolled keys and the pairing state.
@@ -78,6 +82,7 @@ type Store struct {
 	// windowUntil is when the pairing window closes. The window is the
 	// only state that is not persisted: a restart closes it.
 	windowUntil time.Time
+	paired      bool   // a client has enrolled at some time
 	codeHash    []byte // SHA-256 of the current pairing code
 	codeUntil   time.Time
 	codeTries   int
@@ -111,7 +116,7 @@ func Open(path string) (*Store, error) {
 	if f.Version != 1 {
 		return nil, fmt.Errorf("clients: %s has version %d, want 1", path, f.Version)
 	}
-	s.list = f.Clients
+	s.list, s.paired = f.Clients, f.Paired || len(f.Clients) > 0 // a file from before the flag has clients or has none
 	return s, nil
 }
 
@@ -186,6 +191,7 @@ func (s *Store) Add(key ssh.PublicKey, name, via string) (Client, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.paired = true
 	for i, existing := range s.list {
 		if existing.Fingerprint == c.Fingerprint {
 			if name != "" {
@@ -245,7 +251,7 @@ func (s *Store) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(fileFormat{Version: 1, Clients: s.list}, "", "  ")
+	data, err := json.MarshalIndent(fileFormat{Version: 1, Clients: s.list, Paired: s.paired}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -286,11 +292,29 @@ type PairingStatus struct {
 	Attended bool `json:"attended"`
 }
 
-// Unpaired reports whether nobody has enrolled yet. Until someone has, the
-// first key that arrives through the tunnel is enrolled without ceremony:
-// reaching the tunnel at all requires the pairing string.
+// Unpaired reports whether the device is on its first day, with nobody
+// enrolled yet. Only then is the first key that arrives through the tunnel
+// enrolled without ceremony: reaching the tunnel at all requires the
+// pairing string.
+//
+// It stays false once anyone has enrolled, however many clients are
+// removed afterwards. A revoked client still holds the pairing string, so
+// a device that went back to "unpaired" when its last client was revoked
+// would let that client straight back in; only Reset starts over.
 func (s *Store) Unpaired() bool {
-	return s.Count() == 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.paired
+}
+
+// Reset forgets every client, and the device's memory of having been
+// paired: the next key to arrive through a tunnel is enrolled as on a
+// device's first day. It is for a device whose clients were all lost.
+func (s *Store) Reset() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.list, s.paired = nil, false
+	return s.saveLocked()
 }
 
 // PairingWindowOpen reports whether a pairing window is open.

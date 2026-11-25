@@ -67,7 +67,7 @@ func TestAnnounceCodec(t *testing.T) {
 	}
 
 	// Compact JSON, in the documented order, relay fields included.
-	hk := "SHA256:" + base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	hk := testHostKey
 	want := `{"id":"nodekey:aa","name":"desk","os":"windows","arch":"amd64","ver":"0.1.0","ssh":47474,` +
 		`"derp":47475,"stun":47475,"derp_cert":"sha256-raw:` + strings.Repeat("ab", 32) + `",` +
 		`"hk":"` + hk + `","pair":true,"known":true,"lan_mode":"both"}`
