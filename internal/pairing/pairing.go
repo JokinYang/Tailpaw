@@ -37,9 +37,15 @@ const maxParamName = 8
 // Info is what a pairing string carries. Zero relay fields mean the device
 // runs no embedded relay.
 type Info struct {
-	Name     string       // device name
-	Addr     tailcat.Addr // the device's tailcat address (contains the secret)
-	HostKey  string       // "SHA256:<base64>" (ssh.FingerprintSHA256 form)
+	Name string // device name
+	// Addr is the device's tailcat address, and contains the secret: the
+	// pre-shared key. It names whichever relay the device has: its public
+	// one, which reaches it from anywhere, or, for a device that has
+	// picked none yet, its embedded one, which reaches it on its own LAN.
+	Addr    tailcat.Addr
+	HostKey string // "SHA256:<base64>" (ssh.FingerprintSHA256 form)
+	// SSHPort is the TCP port of SSH served directly on the LAN, or 0
+	// when the device serves none and is reached through its relay only.
 	SSHPort  int
 	DERPPort int // 0 when the device has no embedded relay
 	STUNPort int
@@ -158,9 +164,9 @@ func (i *Info) set(key, value string) error {
 
 // Validate reports whether i is complete and well formed: a usable name, an
 // address that carries both a server key and a pre-shared key, a host key
-// fingerprint, ports from 1 to 65535, and relay fields that are either all
-// set or all absent. Parse checks it, and so should the device before it
-// shows a pairing string.
+// fingerprint, a direct SSH port from 0 to 65535 (0 for none), and relay
+// fields that are either all set or all absent. Parse checks it, and so
+// should the device before it shows a pairing string.
 func (i Info) Validate() error {
 	// The error does not quote the name, as ValidName's does: in a damaged
 	// string the name can hold the address.
@@ -182,8 +188,8 @@ func (i Info) Validate() error {
 	if !hostKeyForm.MatchString(i.HostKey) {
 		return errors.New("pairing: host key is not a SHA256 fingerprint")
 	}
-	if err := validPort(i.SSHPort); err != nil {
-		return fmt.Errorf("pairing: ssh port: %w", err)
+	if i.SSHPort < 0 || i.SSHPort > 65535 {
+		return errors.New("pairing: ssh port must be from 0 to 65535")
 	}
 	if i.DERPPort != 0 {
 		if err := validPort(i.DERPPort); err != nil {

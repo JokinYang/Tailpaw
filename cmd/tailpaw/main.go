@@ -19,10 +19,10 @@ func main() {
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
 	}, os.Args[1:])
-	if err != nil && err.Error() != "" {
-		fmt.Fprintf(os.Stderr, "tailpaw: %v\n", err)
-	}
 	if err != nil {
-		os.Exit(1)
+		if err.Error() != "" {
+			fmt.Fprintf(os.Stderr, "tailpaw: %v\n", err)
+		}
+		os.Exit(cli.ExitCode(err))
 	}
 }

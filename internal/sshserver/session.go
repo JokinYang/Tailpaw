@@ -83,7 +83,7 @@ func (s *Server) serveSubsystem(sess gliderssh.Session, name string) {
 func (s *Server) sessionEvent(sess gliderssh.Session, client string, ev audit.Event) audit.Event {
 	src := sourceOf(sess.Context())
 	ev.Type = "session"
-	ev.Origin, ev.Remote, ev.User, ev.Client = src.Origin.String(), src.Remote, sess.User(), client
+	ev.Origin, ev.Remote, ev.User, ev.Client, ev.Peer = src.Origin.String(), src.Remote, sess.User(), client, src.Peer
 	return ev
 }
 

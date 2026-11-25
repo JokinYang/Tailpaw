@@ -13,10 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/tailscale/tailcat"
 
 	"tailpaw/internal/audit"
 	"tailpaw/internal/clients"
+	"tailpaw/internal/pairing"
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/sshserver"
 )
@@ -34,7 +38,13 @@ const (
 	MethodAgentPair    = "agent.pair"
 	MethodAgentClients = "agent.clients"
 	MethodAgentRevoke  = "agent.revoke"
+	MethodAgentLogs    = "agent.logs"
 )
+
+// MethodConfirmEnroll is the one method the agent calls on a caller: on the
+// terminal that opened the pairing window, to confirm a key that asks to
+// enroll. A caller that does not handle it is not asked.
+const MethodConfirmEnroll = "agent.confirm_enroll"
 
 // ControlFile is the control endpoint's name in the data directory.
 const ControlFile = "control.json"
@@ -54,13 +64,45 @@ type ControlStatus struct {
 // ControlPairRequest is the params of agent.pair.
 type ControlPairRequest struct {
 	Minutes int `json:"minutes"`
+	// Yes enrolls every key that presents the code, without anyone
+	// confirming keys on the device. Without it the caller stays
+	// connected and answers MethodConfirmEnroll for each key.
+	Yes bool `json:"yes"`
 }
 
 // ControlPairResult is what agent.pair returns. The code is what a client
-// needs to enroll over the LAN.
+// needs to enroll over the LAN; the pairing string, what it needs to
+// reach the device through a relay.
 type ControlPairResult struct {
-	Code      string    `json:"code"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Code string `json:"code"`
+	// CodeExpiresAt is when the code stops working. It works once.
+	CodeExpiresAt time.Time `json:"code_expires_at"`
+	// WindowUntil is when the pairing window closes.
+	WindowUntil time.Time `json:"window_until"`
+	// Pairing is the device's pairing string, to scan as a QR code or
+	// paste into `tailpaw add`. It is a credential: whoever holds it can
+	// reach the device through its relay. Empty while the device has no
+	// relay to be reached through.
+	Pairing string `json:"pairing,omitempty"`
+}
+
+// ControlConfirmRequest is the params of agent.confirm_enroll: a key that
+// presented the pairing code and asks to be enrolled.
+type ControlConfirmRequest struct {
+	// Name is what the client asked to be called.
+	Name string `json:"name"`
+	// Fingerprint is the key's SHA-256 fingerprint, "SHA256:…". The
+	// client prints the same one as "this computer's key"; matching the
+	// two is what tells that the key is the one the person at the other
+	// computer means to enroll, and not one sent along with the stolen code.
+	Fingerprint string `json:"fingerprint"`
+	// Remote is where the request came from.
+	Remote string `json:"remote,omitempty"`
+}
+
+// ControlConfirmResult is what agent.confirm_enroll answers.
+type ControlConfirmResult struct {
+	Approved bool `json:"approved"`
 }
 
 // ControlClientsRequest is the params of agent.clients.
@@ -82,6 +124,17 @@ type ControlRevokeRequest struct {
 type ControlRevokeResult struct {
 	Revoked bool            `json:"revoked"`
 	Client  *clients.Client `json:"client,omitempty"`
+}
+
+// ControlLogsRequest is the params of agent.logs.
+type ControlLogsRequest struct {
+	// Lines is how many of the last lines to return; zero or less means 200.
+	Lines int `json:"lines"`
+}
+
+// ControlLogsResult is what agent.logs returns.
+type ControlLogsResult struct {
+	Lines []string `json:"lines"`
 }
 
 type controlInfo struct {
@@ -152,6 +205,21 @@ func (a *Agent) serveControl(c *control) {
 			rpc.Handle(MethodAgentStatus, func(context.Context, json.RawMessage) (any, error) {
 				return a.controlStatus(), nil
 			})
+			rpc.Handle(MethodAgentLogs, func(_ context.Context, raw json.RawMessage) (any, error) {
+				var req ControlLogsRequest
+				if err := protocol.DecodeParams(raw, &req); err != nil {
+					return nil, err
+				}
+				lines := req.Lines
+				if lines <= 0 {
+					lines = 200
+				}
+				return ControlLogsResult{Lines: a.logs.tail(lines)}, nil
+			})
+			// opened is the approver this connection set, once it opened a
+			// pairing window. Handlers run in their own goroutines, and
+			// this is read after Serve returns.
+			var opened atomic.Value
 			rpc.Handle(MethodAgentPair, func(_ context.Context, raw json.RawMessage) (any, error) {
 				var req ControlPairRequest
 				if err := protocol.DecodeParams(raw, &req); err != nil {
@@ -161,9 +229,22 @@ func (a *Agent) serveControl(c *control) {
 					return nil, protocol.NewError(protocol.CodeInvalidParams, "minutes must be between 1 and 60")
 				}
 				window := time.Duration(req.Minutes) * time.Minute
-				code, expires := a.clients.OpenPairing(window, min(5*time.Minute, window))
+				code, codeExpires := a.clients.OpenPairing(window, min(5*time.Minute, window))
+				var approver clients.EnrollApprover
+				if req.Yes {
+					approver = clients.ApproveAll{}
+				} else {
+					// The caller confirms each key, over this connection,
+					// so the window needs the connection to stay.
+					approver = &rpcApprover{conn: rpc, logf: a.logf}
+				}
+				a.clients.SetApprover(approver)
+				opened.Store(approver)
 				a.audit.Log(audit.Event{Type: "pairing", Outcome: "ok", Detail: fmt.Sprintf("window open for %d minutes by the device's user", req.Minutes)}) //nolint:errcheck
-				return ControlPairResult{Code: code, ExpiresAt: expires}, nil
+				return ControlPairResult{
+					Code: code, CodeExpiresAt: codeExpires, WindowUntil: time.Now().Add(window),
+					Pairing: a.pairingString(),
+				}, nil
 			})
 			rpc.Handle(MethodAgentClients, func(context.Context, json.RawMessage) (any, error) {
 				return ControlClientsResult{Clients: a.clients.List()}, nil
@@ -176,6 +257,16 @@ func (a *Agent) serveControl(c *control) {
 				return a.controlRevoke(req)
 			})
 			rpc.Serve(context.Background()) //nolint:errcheck // ends with the connection
+			// The command line went away. A window whose keys it was to
+			// confirm would let nobody in; it is closed. One opened with
+			// --yes stands.
+			if approver, ok := opened.Load().(clients.EnrollApprover); ok {
+				a.clients.ClearApprover(approver)
+				if _, auto := approver.(clients.ApproveAll); !auto {
+					a.clients.ClosePairing()
+					a.audit.Log(audit.Event{Type: "pairing", Outcome: "ok", Detail: "window closed: the terminal that confirmed keys went away"}) //nolint:errcheck
+				}
+			}
 		}()
 	}
 }
@@ -194,6 +285,53 @@ func (a *Agent) controlAuth(in *bufio.Reader, conn net.Conn, token string) bool 
 		return false
 	}
 	return true
+}
+
+// rpcApprover confirms keys on the terminal that opened the pairing
+// window: the one connected through conn, which handles
+// MethodConfirmEnroll.
+type rpcApprover struct {
+	conn *protocol.Conn
+	logf func(format string, args ...any)
+}
+
+// Approve asks the terminal and waits for its answer.
+func (r *rpcApprover) Approve(ctx context.Context, req clients.EnrollRequest) bool {
+	ctx, cancel := context.WithTimeout(ctx, enrollConfirmTimeout)
+	defer cancel()
+	var res ControlConfirmResult
+	err := r.conn.Call(ctx, MethodConfirmEnroll, ControlConfirmRequest{Name: req.Name, Fingerprint: req.Fingerprint, Remote: req.Remote}, &res)
+	if err != nil {
+		r.logf("agent: asking the terminal about %s: %v", req.Fingerprint, err)
+		return false
+	}
+	return res.Approved
+}
+
+// pairingString is the device's pairing string, empty while the device
+// has no relay to be reached through.
+func (a *Agent) pairingString() string {
+	derp, stun := a.relayPorts()
+	addr, ok := a.identity.PairingAddr(derp, stun)
+	if !ok {
+		return ""
+	}
+	lan := a.lanInfo()
+	info := pairing.Info{
+		Name: a.name, Addr: tailcat.Addr(addr), HostKey: a.HostKeyFingerprint(),
+		SSHPort: lan.SSHPort, DERPPort: lan.DERPPort, STUNPort: lan.STUNPort, DERPCert: a.tunnelInfo().DERPCert,
+	}
+	if err := info.Validate(); err != nil {
+		a.logf("agent %s: the device's pairing string does not validate: %v", a.name, err)
+		return ""
+	}
+	return pairing.Encode(info)
+}
+
+// relayPorts are the embedded relay's ports, or 0 and 0 with no relay.
+func (a *Agent) relayPorts() (derp, stun int) {
+	st := a.tunnelStatus()
+	return st.DERPPort, st.STUNPort
 }
 
 // controlStatus describes the agent for its command line.

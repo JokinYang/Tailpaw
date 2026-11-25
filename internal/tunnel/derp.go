@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tailscale/tailcat"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
@@ -127,12 +128,9 @@ type DERPConfig struct {
 	// tunnel from relayed to direct.
 	STUNAddr string
 	// HostName is the relay node's HostName and the certificate's DNS
-	// name. Empty means DefaultDERPHostName.
+	// name. Empty means DefaultDERPHostName, which is also the name
+	// Identity.EnsureDERPCert puts on the certificate.
 	HostName string
-	// RegionID and RegionCode identify the relay to tailcat. Zero RegionID
-	// means DefaultLANRegionID.
-	RegionID   int
-	RegionCode string
 	// Cert is the relay's certificate. Nil generates an ephemeral one,
 	// which is fine for tests only: its pin could not be persisted.
 	Cert *DERPCert
@@ -165,12 +163,6 @@ func StartEmbeddedDERP(ctx context.Context, cfg DERPConfig) (*EmbeddedDERP, erro
 	}
 	if cfg.HostName == "" {
 		cfg.HostName = DefaultDERPHostName
-	}
-	if cfg.RegionID == 0 {
-		cfg.RegionID = DefaultLANRegionID
-	}
-	if cfg.RegionCode == "" {
-		cfg.RegionCode = DefaultLANRegionCode
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = logger.Discard
@@ -276,23 +268,60 @@ func (d *EmbeddedDERP) Cert() *DERPCert { return d.cert }
 // the relay over loopback whatever the LAN address turns out to be. Clients
 // use the LAN address instead, in an address synthesized from this region.
 func (d *EmbeddedDERP) Region(ip netip.Addr) *tailcfg.DERPRegion {
-	regionID := tailcfg.DERPRegionID(d.cfg.RegionID)
+	return LANRegion(ip, d.DERPPort(), d.STUNPort(), d.certHash)
+}
+
+// LANRegion is the DERP region describing a device's embedded relay as it
+// is reached at ip. derpPort and stunPort are the relay's ports and
+// certHash the hex SHA-256 of its certificate.
+//
+// The node's HostName is the name on that certificate, since the relay's
+// client checks the certificate against it, on top of the hash.
+func LANRegion(ip netip.Addr, derpPort, stunPort int, certHash string) *tailcfg.DERPRegion {
 	return &tailcfg.DERPRegion{
-		RegionID:   regionID,
-		RegionCode: d.cfg.RegionCode,
+		RegionID:   DefaultLANRegionID,
+		RegionCode: DefaultLANRegionCode,
 		Nodes: []*tailcfg.DERPNode{{
-			Name:     d.cfg.HostName,
-			RegionID: regionID,
-			HostName: d.cfg.HostName,
+			Name:     DefaultDERPHostName,
+			RegionID: DefaultLANRegionID,
+			HostName: DefaultDERPHostName,
 			IPv4:     ip.String(),
 			// "none" is netcheck's "no IPv6 probes" value; anything else
 			// leaves a doomed probe running until its timeout.
 			IPv6:     "none",
-			STUNPort: d.STUNPort(),
-			DERPPort: d.DERPPort(),
-			CertName: "sha256-raw:" + d.certHash,
+			STUNPort: stunPort,
+			DERPPort: derpPort,
+			CertName: "sha256-raw:" + certHash,
 		}},
 	}
+}
+
+// IsEmbeddedRelay reports whether region is one of Tailpaw's own embedded
+// relays rather than a public one: the two are told apart by the region
+// code, which every embedded relay has the same of.
+func IsEmbeddedRelay(region *tailcfg.DERPRegion) bool {
+	return region != nil && region.RegionCode == DefaultLANRegionCode
+}
+
+// RelayAddr is the tailcat address that reaches a device through its
+// embedded LAN relay at ip. base is any address of the device, such as the
+// one in its pairing string: what it carries, the device's keys and the
+// pre-shared key, is carried over unchanged, and only the relay changes.
+//
+// The result embeds the whole region, so a client using it fetches no
+// relay map and needs no internet access.
+func RelayAddr(base string, ip netip.Addr, derpPort, stunPort int, certHash string) (string, error) {
+	ci, err := tailcat.ParseAddr(tailcat.Addr(base))
+	if err != nil {
+		return "", fmt.Errorf("tunnel: device address: %w", err)
+	}
+	if derpPort < 1 || derpPort > 65535 || stunPort < 1 || stunPort > 65535 {
+		return "", fmt.Errorf("tunnel: relay ports %d and %d are not ports", derpPort, stunPort)
+	}
+	if len(certHash) != 64 {
+		return "", errors.New("tunnel: the relay certificate pin is not a SHA-256 hex hash")
+	}
+	return string(SynthesizeAddr(ci, LANRegion(ip, derpPort, stunPort, certHash))), nil
 }
 
 // WaitConnected blocks until the node with public key k has registered with

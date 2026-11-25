@@ -160,12 +160,12 @@ var wireTypes = []struct {
 	{reflect.TypeOf(ShellInfo{}), []string{"default", "available"}},
 	{reflect.TypeOf(CodePage{}), []string{"oem", "ansi"}},
 	{reflect.TypeOf(LANInfo{}), []string{"ips", "ssh_port", "derp_port", "stun_port", "lan_mode"}},
-	{reflect.TypeOf(TunnelInfo{}), []string{"wan_addr", "wan_ready", "lan_ready", "derp_cert"}},
+	{reflect.TypeOf(TunnelInfo{}), []string{"wan_addr", "lan_addr", "wan_ready", "lan_ready", "derp_cert", "wan_error"}},
 	{reflect.TypeOf(TaskLimits{}), []string{
 		"max_running", "default_timeout_s", "max_timeout_s", "ring_bytes", "spill_bytes", "max_inline_bytes",
 	}},
 	{reflect.TypeOf(DeviceEnrollRequest{}), []string{"name", "public_key"}},
-	{reflect.TypeOf(DeviceEnrollResult{}), []string{"host_key", "tunnel"}},
+	{reflect.TypeOf(DeviceEnrollResult{}), []string{"name", "host_key", "tunnel"}},
 	{reflect.TypeOf(PairOpenRequest{}), []string{"minutes"}},
 	{reflect.TypeOf(PairOpenResult{}), []string{"expires_at"}},
 	{reflect.TypeOf(TaskStartRequest{}), []string{
@@ -280,7 +280,7 @@ func TestWireTypesDecodeWhatTheOtherEndSends(t *testing.T) {
 		"shells": {"default": "powershell", "available": ["pwsh", "cmd"]},
 		"code_page": {"oem": 936, "ansi": 936},
 		"lan": {"ips": ["10.0.0.5"], "ssh_port": 47474, "derp_port": 47475, "stun_port": 47475, "lan_mode": "both"},
-		"tunnel": {"wan_addr": "tailpaw://x", "wan_ready": true, "lan_ready": false, "derp_cert": "sha256-raw:ff"},
+		"tunnel": {"wan_addr": "tcwan", "lan_addr": "tclan", "wan_ready": true, "lan_ready": false, "derp_cert": "ff", "wan_error": "why"},
 		"paired_as": "laptop",
 		"limits": {"max_running": 4, "default_timeout_s": 3600, "max_timeout_s": 604800, "ring_bytes": 1048576,
 			"spill_bytes": 67108864, "max_inline_bytes": 65536}
@@ -293,7 +293,7 @@ func TestWireTypesDecodeWhatTheOtherEndSends(t *testing.T) {
 		Shells:   ShellInfo{Default: "powershell", Available: []string{"pwsh", "cmd"}},
 		CodePage: CodePage{OEM: 936, ANSI: 936},
 		LAN:      LANInfo{IPs: []string{"10.0.0.5"}, SSHPort: 47474, DERPPort: 47475, STUNPort: 47475, LANMode: LANModeBoth},
-		Tunnel:   TunnelInfo{WANAddr: "tailpaw://x", WANReady: true, DERPCert: "sha256-raw:ff"},
+		Tunnel:   TunnelInfo{WANAddr: "tcwan", LANAddr: "tclan", WANReady: true, DERPCert: "ff", WANError: "why"},
 		PairedAs: "laptop",
 		Limits: TaskLimits{
 			MaxRunning: 4, DefaultTimeoutS: 3600, MaxTimeoutS: 604800, RingBytes: 1048576, SpillBytes: 67108864,

@@ -42,7 +42,7 @@ func newKey(t *testing.T) testKey {
 // startAgent runs an agent on the loopback interface until the test ends.
 func startAgent(t *testing.T, configure func(*Config)) *Agent {
 	t.Helper()
-	cfg := Config{DataDir: t.TempDir(), Name: "bench-01", Version: "0.1.0-test", SSHPort: 0}
+	cfg := Config{DataDir: t.TempDir(), Name: "bench-01", Version: "0.1.0-test", SSHPort: 0, DiscoverPort: -1}
 	if configure != nil {
 		configure(&cfg)
 	}

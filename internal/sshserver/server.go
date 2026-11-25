@@ -74,6 +74,9 @@ type Options struct {
 	// Tailpaw serves the "tailpaw" subsystem. Nil leaves the subsystem
 	// unavailable.
 	Tailpaw gliderssh.SubsystemHandler
+	// PeerKey names the tunnel node a connection came through, for the
+	// audit trail. Nil records no node key.
+	PeerKey func(net.Conn) (nodeKey string, ok bool)
 	// HandshakeTimeout bounds the time to complete the SSH handshake,
 	// authentication included. Zero means 15 seconds.
 	HandshakeTimeout time.Duration

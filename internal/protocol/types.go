@@ -107,19 +107,31 @@ const (
 	LANModeOff    = "off"
 )
 
-// TunnelInfo is the device's tailcat tunnel, through which it is reachable
-// from other networks.
+// TunnelInfo is the device's tunnel, through which it is reachable from
+// wherever its relay is: from other networks through the public relay,
+// and from its own LAN through the relay it embeds.
 type TunnelInfo struct {
 	// WANAddr is the tailcat address through the public relay, empty if
-	// the device has none.
+	// the device has picked no public relay yet. It holds the device's
+	// pre-shared key: a credential, to be kept as one.
 	WANAddr string `json:"wan_addr"`
-	// WANReady and LANReady report whether the device is reachable through
-	// each tunnel: the public relay and the embedded LAN relay.
+	// LANAddr is the tailcat address through the device's embedded relay,
+	// empty if the device runs none. It carries the same keys as WANAddr
+	// and differs only in the relay, which a client re-points at the
+	// device's LAN address.
+	LANAddr string `json:"lan_addr"`
+	// WANReady and LANReady report whether the device is registered with
+	// each relay: the public one and the embedded one. For the public
+	// one that is all the device can see: whether it is reachable from
+	// another network is proven only by a connection.
 	WANReady bool `json:"wan_ready"`
 	LANReady bool `json:"lan_ready"`
-	// DERPCert pins the certificate of the embedded relay,
-	// "sha256-raw:<hex>".
+	// DERPCert pins the certificate of the embedded relay: the hex
+	// SHA-256 of it.
 	DERPCert string `json:"derp_cert"`
+	// WANError says why the device serves no public relay, when it does
+	// not.
+	WANError string `json:"wan_error,omitempty"`
 }
 
 // TaskLimits are the limits the agent enforces on tasks, so that a client
@@ -152,6 +164,9 @@ type DeviceEnrollRequest struct {
 // DeviceEnrollResult is what device.enroll returns: what a pairing string
 // is built from.
 type DeviceEnrollResult struct {
+	// Name is what the device calls the client from then on: the name it
+	// asked for, unless another client has it.
+	Name    string     `json:"name"`
 	HostKey string     `json:"host_key"`
 	Tunnel  TunnelInfo `json:"tunnel"`
 }

@@ -41,6 +41,9 @@ type Access struct {
 	Client string // the enrolled client's name; empty unless Level is AccessFull
 	Origin Origin
 	User   string // the account name the client asked for
+	// Remote is the address the connection came from: a LAN address, or
+	// a tunnel address for a connection through a tunnel.
+	Remote string
 }
 
 // EnrollAllowed reports whether this connection may enroll a key: only one
@@ -50,6 +53,9 @@ func (a Access) EnrollAllowed() bool { return a.Level == AccessPairingCode }
 // SessionAccess reports what the connection behind a session proved.
 func SessionAccess(ctx gliderssh.Context) Access {
 	a := Access{Origin: originOf(ctx), User: ctx.User()}
+	if addr := ctx.RemoteAddr(); addr != nil {
+		a.Remote = addr.String()
+	}
 	ctx.Lock()
 	defer ctx.Unlock()
 	if lvl, _ := ctx.Value(ctxKeyAuth).(authLevel); lvl != authNone {
@@ -70,6 +76,7 @@ const authFailureDelay = 500 * time.Millisecond
 // Keys for the per-connection state the callbacks leave for later ones.
 var (
 	ctxKeyOrigin  = &struct{ name string }{"origin"}
+	ctxKeyPeer    = &struct{ name string }{"peer"}
 	ctxKeyAuth    = &struct{ name string }{"auth"}
 	ctxKeyName    = &struct{ name string }{"client-name"}
 	ctxKeyPending = &struct{ name string }{"pending-key"}
@@ -81,6 +88,7 @@ var (
 type source struct {
 	Origin Origin
 	Remote string
+	Peer   string // the tunnel node key, for a tunnel connection
 }
 
 func originOf(ctx gliderssh.Context) Origin {
@@ -91,7 +99,14 @@ func originOf(ctx gliderssh.Context) Origin {
 }
 
 func sourceOf(ctx gliderssh.Context) source {
-	return source{Origin: originOf(ctx), Remote: ctx.RemoteAddr().String()}
+	src := source{Origin: originOf(ctx)}
+	if addr := ctx.RemoteAddr(); addr != nil {
+		src.Remote = addr.String()
+	}
+	if peer, ok := ctx.Value(ctxKeyPeer).(string); ok {
+		src.Peer = peer
+	}
+	return src
 }
 
 // throttleKey names who a failed authentication is charged to: the LAN
@@ -115,8 +130,16 @@ func (s *Server) connStarted(ctx gliderssh.Context, conn net.Conn) net.Conn {
 		origin = oc.origin
 		conn = oc.Conn
 	}
-	ctx.SetValue(ctxKeyOrigin, origin)
 	ev := audit.Event{Type: "connect", Origin: origin.String(), Remote: conn.RemoteAddr().String()}
+	// A tunnel connection says which node it came from, and that is all
+	// it says about who sent it: the node key goes to the record.
+	if s.opts.PeerKey != nil {
+		if peer, ok := s.opts.PeerKey(conn); ok {
+			ctx.SetValue(ctxKeyPeer, peer)
+			ev.Peer = peer
+		}
+	}
+	ctx.SetValue(ctxKeyOrigin, origin)
 	if s.limiter.blocked(throttleKey(origin, conn.RemoteAddr())) {
 		ev.Outcome, ev.Detail = "denied", "too many failed authentications"
 		s.log(ev)

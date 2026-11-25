@@ -17,7 +17,10 @@ type Event struct {
 	Type   string    `json:"type"`             // connect, auth, enroll, session, forward
 	Origin string    `json:"origin,omitempty"` // lan, tunnel-wan, tunnel-lan
 	Remote string    `json:"remote,omitempty"` // address the connection came from
-	User   string    `json:"user,omitempty"`   // account name the client asked for
+	// Peer is the tunnel node key a connection came through, for one that
+	// came through a tunnel.
+	Peer string `json:"peer,omitempty"`
+	User string `json:"user,omitempty"` // account name the client asked for
 
 	// Outcome is ok, denied or failed.
 	Outcome string `json:"outcome,omitempty"`

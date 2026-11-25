@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,9 +50,18 @@ type Device struct {
 	Name    string `json:"name"`
 	ID      string `json:"id"`       // device node public key text, "nodekey:<hex>"
 	HostKey string `json:"host_key"` // "SHA256:…" — pinned; a mismatch is a hard error elsewhere
+	// Hostname is the machine's own name, as the device reported it. A
+	// paired device is looked for on the LAN as "<Hostname>.local".
+	Hostname string `json:"hostname,omitempty"`
 	// WANAddr is the tailcat address through the public relay. It holds
-	// the device's pre-shared key, so it is a secret.
-	WANAddr  string    `json:"wan_addr"`
+	// the device's pre-shared key, so it is a secret, and it is empty
+	// until the device has picked a public relay region.
+	WANAddr string `json:"wan_addr,omitempty"`
+	// LANAddr is the tailcat address through the device's embedded LAN
+	// relay, as the device itself reaches it: the same keys and pre-shared
+	// key as WANAddr, with another relay. A client re-points the relay at
+	// one of LANIPs. Empty when the device runs no embedded relay.
+	LANAddr  string    `json:"lan_addr,omitempty"`
 	SSHPort  int       `json:"ssh_port"`
 	DERPPort int       `json:"derp_port,omitempty"` // 0 = no embedded relay
 	STUNPort int       `json:"stun_port,omitempty"`
@@ -61,6 +71,18 @@ type Device struct {
 	RTTMS    int64     `json:"rtt_ms,omitempty"`
 	PairedAt time.Time `json:"paired_at"`
 	LastOK   time.Time `json:"last_ok,omitzero"` // last successful contact
+}
+
+// BaseAddr is an address of the device's tunnel identity: through the
+// public relay when it has one, else through the embedded one. Both carry
+// the same keys and pre-shared key, which is what a client needs to build
+// an address through any relay. It is empty when the registry knows of no
+// tunnel to the device, which is never the case for a stored device.
+func (d Device) BaseAddr() string {
+	if d.WANAddr != "" {
+		return d.WANAddr
+	}
+	return d.LANAddr
 }
 
 // Update is what one successful contact taught about a device. Empty and
@@ -77,6 +99,10 @@ type Update struct {
 	// WANAddr is the device's current public-relay address, when it
 	// reported one.
 	WANAddr string
+	// LANAddr is the device's current address through its embedded relay.
+	LANAddr string
+	// Hostname is the machine's own name, as the device reported it.
+	Hostname string
 	// The embedded relay's details, as the device reported them.
 	DERPPort, STUNPort int
 	DERPCert           string
@@ -181,7 +207,7 @@ func (r *Registry) Put(d Device) error {
 	if d.HostKey == "" {
 		return fmt.Errorf("registry: device %q has no host key", d.Name)
 	}
-	if d.WANAddr == "" {
+	if d.BaseAddr() == "" {
 		return fmt.Errorf("registry: device %q has no address", d.Name)
 	}
 	d = clone(d)
@@ -247,6 +273,12 @@ func (r *Registry) Touch(name string, upd Update) error {
 	if upd.WANAddr != "" {
 		d.WANAddr = upd.WANAddr
 	}
+	if upd.LANAddr != "" {
+		d.LANAddr = upd.LANAddr
+	}
+	if upd.Hostname != "" {
+		d.Hostname = upd.Hostname
+	}
 	if upd.DERPPort != 0 {
 		d.DERPPort = upd.DERPPort
 	}
@@ -255,6 +287,33 @@ func (r *Registry) Touch(name string, upd Update) error {
 	}
 	if upd.DERPCert != "" {
 		d.DERPCert = upd.DERPCert
+	}
+	return r.saveLocked()
+}
+
+// NoteLAN records LAN addresses the device was heard from, without that
+// counting as a contact: a discovery announce says where the device is,
+// not that it admitted this tool. The addresses go to the front of
+// LANIPs, the first one first. It fails with ErrNotFound when the device
+// is not in the registry.
+func (r *Registry) NoteLAN(name string, ips ...string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i := r.index(name)
+	if i < 0 {
+		return fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	d := &r.list[i]
+	before := slices.Clone(d.LANIPs)
+	// Each address goes to the front, so the last one is noted first.
+	for i := len(ips) - 1; i >= 0; i-- {
+		if net.ParseIP(ips[i]) == nil {
+			continue
+		}
+		d.LANIPs = pushLANIP(d.LANIPs, ips[i])
+	}
+	if slices.Equal(before, d.LANIPs) {
+		return nil // nothing to write
 	}
 	return r.saveLocked()
 }
@@ -325,21 +384,32 @@ func (r *Registry) saveLocked() error {
 // FromPairing turns what a pairing string carried into a registry entry.
 // now is when the pairing happened.
 //
+// The address goes to WANAddr or to LANAddr by the relay it names: the
+// device's public one, or the one it embeds, which is the case for a
+// device paired on its LAN before it ever picked a public relay.
+//
 // ID is empty when p.Addr does not parse; pairing.Validate rejects such an
 // Info beforehand.
 func FromPairing(p pairing.Info, now time.Time) Device {
 	d := Device{
 		Name:     p.Name,
 		HostKey:  p.HostKey,
-		WANAddr:  string(p.Addr),
 		SSHPort:  p.SSHPort,
 		DERPPort: p.DERPPort,
 		STUNPort: p.STUNPort,
 		DERPCert: p.DERPCert,
 		PairedAt: now.UTC(),
 	}
-	if ci, err := tunnel.ParseAddr(p.Addr); err == nil {
-		d.ID = ci.ServerPublic.String()
+	ci, err := tunnel.ParseAddr(p.Addr)
+	if err != nil {
+		d.WANAddr = string(p.Addr)
+		return d
+	}
+	d.ID = ci.ServerPublic.String()
+	if len(ci.Region) == 1 && tunnel.IsEmbeddedRelay(ci.Region[0]) {
+		d.LANAddr = string(p.Addr)
+	} else {
+		d.WANAddr = string(p.Addr)
 	}
 	return d
 }

@@ -21,16 +21,26 @@ import (
 
 	"tailpaw/internal/audit"
 	"tailpaw/internal/clients"
+	"tailpaw/internal/discover"
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/shellrun"
 	"tailpaw/internal/sshserver"
 	"tailpaw/internal/tasks"
+	"tailpaw/internal/tunnel"
 )
 
 // Defaults for Config fields left at zero.
 const (
 	DefaultInlineBytes = 64 << 10  // per stream in an inline result
 	MaxInlineBytes     = 384 << 10 // keeps a result under the protocol's frame limit, base64 included
+
+	// DefaultRelayPort is the embedded LAN relay's TCP and UDP port. The
+	// command line listens on it; the agent itself is told where to listen.
+	DefaultRelayPort = 47475
+
+	// enrollConfirmTimeout is how long a key asking to enroll waits for
+	// the device's answer.
+	enrollConfirmTimeout = 90 * time.Second
 )
 
 // Config configures an Agent.
@@ -41,11 +51,45 @@ type Config struct {
 	// Name is what the device is called. Empty means the host name.
 	Name    string
 	Version string
+
+	// SSHBind is the local address to serve SSH on directly, "host:port".
+	// Empty means every interface, with the port SSHPort.
+	SSHBind string
 	// SSHPort is the TCP port of the direct SSH listener on the LAN. Zero
 	// lets the system pick one; below zero turns the listener off.
 	SSHPort int
-	// DefaultShell runs the commands of ordinary SSH sessions. Empty means
-	// shellrun.Default.
+
+	// RelayAddr and STUNAddr are the TCP and the UDP listen address of
+	// the embedded LAN relay, through which the device is reachable on
+	// its LAN without serving SSH on the wire: "0.0.0.0:47475" for both.
+	// An empty RelayAddr turns the relay, and with it the LAN tunnel, off.
+	// Tests bind both to "127.0.0.1:0".
+	RelayAddr string
+	STUNAddr  string
+	// WAN serves the device through Tailscale's public relays too, which
+	// is what makes it reachable from other networks. It is started last
+	// and in the background (see tunnel.Node).
+	WAN bool
+	// DERPMapURL fetches the public relay map from elsewhere than
+	// tailcat's server, for a relay of one's own.
+	DERPMapURL string
+	// RegionID fixes the public relay region to the one with this ID
+	// instead of the one the device picked for itself.
+	RegionID int
+
+	// DiscoverPort is the UDP port that answers LAN discovery probes. Zero
+	// lets the system pick one; below zero turns discovery off.
+	DiscoverPort int
+	// DiscoverBind is the network address to answer probes on. Empty
+	// means every interface, which broadcasts need.
+	DiscoverBind string
+	// DiscoverMode says which probes are answered. Empty means open.
+	DiscoverMode discover.Mode
+	// DiscoverMulticast also answers multicast probes. Off by default.
+	DiscoverMulticast bool
+
+	// DefaultShell runs the commands of ordinary SSH sessions. Empty
+	// means shellrun.Default.
 	DefaultShell string
 	// HandshakeTimeout bounds the SSH handshake. Zero means 15 seconds.
 	HandshakeTimeout time.Duration
@@ -54,29 +98,21 @@ type Config struct {
 	// MaxInlineBytes caps what each stream contributes to an inline result.
 	// Zero means DefaultInlineBytes.
 	MaxInlineBytes int
-	// Tunnel reports the device's tailcat tunnels, if it serves any.
-	Tunnel TunnelStatus
-	// Logf receives diagnostics. Nil discards them.
-	Logf func(format string, args ...any)
-}
 
-// TunnelStatus is what the tunnel layer reports about itself: for device
-// info, for pairing strings, and for the LAN addresses a client needs.
-type TunnelStatus interface {
-	// Info describes the tunnels as they are right now.
-	Info() protocol.TunnelInfo
-	// ID is the device's node public key as text, "nodekey:<hex>", or
-	// empty when the device has no tunnel identity.
-	ID() string
-	// LAN describes the embedded relay and says "tunnel" as its LAN mode
-	// when the device can be reached through it on the LAN.
-	LAN() protocol.LANInfo
+	// Logf receives the agent's own diagnostics. Nil discards them.
+	// They are kept for `tailpaw agent logs` either way.
+	Logf func(format string, args ...any)
+	// Debugf receives the tunnel's and the network stack's diagnostics,
+	// which are many. Nil keeps them for `tailpaw agent logs` only.
+	Debugf func(format string, args ...any)
 }
 
 // Agent is the device side of Tailpaw.
 type Agent struct {
 	cfg       Config
 	logf      func(format string, args ...any)
+	debugf    func(format string, args ...any)
+	logs      *logRing
 	name      string
 	hostKey   ssh.Signer
 	audit     *audit.Logger
@@ -84,10 +120,17 @@ type Agent struct {
 	tasks     *tasks.Registry
 	ssh       *sshserver.Server
 	inlineMax int64
+	identity  *tunnel.Identity
 
 	mu   sync.Mutex
 	addr net.Addr
 	ctrl *control
+	// responder answers LAN discovery probes; nil when discovery is off.
+	responder *discover.Responder
+	discover  net.Addr
+	// node is the tunnel layer once Run has started it, and nil before
+	// and after.
+	node *tunnel.Node
 }
 
 // New prepares an agent. It listens nowhere until Run.
@@ -98,10 +141,11 @@ func New(cfg Config) (*Agent, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("agent: data directory: %w", err)
 	}
-	logf := cfg.Logf
-	if logf == nil {
-		logf = func(string, ...any) {}
+	if cfg.DiscoverMode != "" && cfg.DiscoverMode != discover.ModeOpen && cfg.DiscoverMode != discover.ModeHidden && cfg.DiscoverMode != discover.ModeOff {
+		return nil, fmt.Errorf("agent: discovery mode %q: want open, hidden or off", cfg.DiscoverMode)
 	}
+	logs := newLogRing(logRingLines)
+	logf := logs.add(cfg.Logf)
 	name := cfg.Name
 	if name == "" {
 		if host, err := os.Hostname(); err == nil {
@@ -127,6 +171,10 @@ func New(cfg Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	identity, err := tunnel.LoadOrCreateIdentity(filepath.Join(cfg.DataDir, tunnel.IdentityFile))
+	if err != nil {
+		return nil, err
+	}
 	inlineMax := int64(cfg.MaxInlineBytes)
 	if inlineMax <= 0 {
 		inlineMax = DefaultInlineBytes
@@ -134,8 +182,8 @@ func New(cfg Config) (*Agent, error) {
 	inlineMax = min(inlineMax, MaxInlineBytes)
 
 	a := &Agent{
-		cfg: cfg, logf: logf, name: name, hostKey: hostKey,
-		audit: auditLog, clients: store, tasks: registry, inlineMax: inlineMax,
+		cfg: cfg, logf: logf, debugf: logs.add(cfg.Debugf), logs: logs, name: name, hostKey: hostKey,
+		audit: auditLog, clients: store, tasks: registry, inlineMax: inlineMax, identity: identity,
 	}
 	sshServer, err := sshserver.New(sshserver.Options{
 		HostKey:          hostKey,
@@ -145,13 +193,27 @@ func New(cfg Config) (*Agent, error) {
 		DefaultShell:     shellrun.Shell(cfg.DefaultShell),
 		Tailpaw:          a.tailpawSubsystem,
 		HandshakeTimeout: cfg.HandshakeTimeout,
-		Logf:             logf,
+		// Which node asked is the one thing a tunnel connection says about
+		// itself; it goes to the audit trail.
+		PeerKey: a.peerKey,
+		Logf:    logf,
 	})
 	if err != nil {
 		return nil, err
 	}
 	a.ssh = sshServer
 	return a, nil
+}
+
+// peerKey names the tunnel node a connection came from, when a tunnel did.
+func (a *Agent) peerKey(c net.Conn) (string, bool) {
+	a.mu.Lock()
+	node := a.node
+	a.mu.Unlock()
+	if node == nil {
+		return "", false
+	}
+	return node.PeerKey(c)
 }
 
 func (a *Agent) version() string {
@@ -176,30 +238,180 @@ func (a *Agent) Addr() net.Addr {
 	return a.addr
 }
 
-// Run serves until ctx ends, then shuts everything down.
+// Tunnel is the device's tunnel layer: nil before Run has started it and
+// after Close.
+func (a *Agent) Tunnel() *tunnel.Node {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.node
+}
+
+// Run serves until ctx ends, then shuts everything down. Only one agent
+// serves a data directory at a time.
+//
+// The LAN paths come up first: the embedded relay and the LAN tunnel,
+// then SSH directly on the LAN and discovery. The public relay is left to
+// the background, since a device on a LAN without internet access would
+// otherwise wait for a timeout it cannot avoid.
 func (a *Agent) Run(ctx context.Context) error {
+	release, err := acquireLock(a.cfg.DataDir)
+	if err != nil {
+		a.Close()
+		return fmt.Errorf("agent: %w", err)
+	}
+	defer release()
+
+	if err := a.startTunnel(ctx); err != nil {
+		a.Close()
+		return err
+	}
 	if a.cfg.SSHPort >= 0 {
-		addr, err := a.ssh.ListenAndServe(sshserver.OriginLAN, fmt.Sprintf(":%d", a.cfg.SSHPort))
+		addr := a.cfg.SSHBind
+		if addr == "" {
+			addr = fmt.Sprintf(":%d", a.cfg.SSHPort)
+		}
+		listen, err := a.ssh.ListenAndServe(sshserver.OriginLAN, addr)
 		if err != nil {
 			a.Close()
 			return fmt.Errorf("agent: listening for SSH: %w", err)
 		}
 		a.mu.Lock()
-		a.addr = addr
+		a.addr = listen
 		a.mu.Unlock()
-		a.logf("agent %s: direct SSH on %s", a.name, addr)
+		a.logf("agent %s: direct SSH on %s", a.name, listen)
 	}
 	if err := a.startControl(); err != nil {
 		a.logf("agent %s: %v; `tailpaw agent pair` and friends will not work", a.name, err)
+	}
+	if a.cfg.DiscoverPort >= 0 && a.cfg.DiscoverMode != discover.ModeOff {
+		if err := a.startDiscovery(ctx); err != nil {
+			a.logf("agent %s: %v; `tailpaw add --lan` will not find this device", a.name, err)
+		}
 	}
 	<-ctx.Done()
 	a.Close()
 	return nil
 }
 
+// startTunnel starts the tunnel layer and serves SSH on whatever tunnels
+// it opens: the LAN one at once, the public one whenever it comes up.
+func (a *Agent) startTunnel(ctx context.Context) error {
+	a.mu.Lock()
+	node, err := tunnel.Start(ctx, tunnel.NodeOptions{
+		Identity:  a.identity,
+		DataDir:   a.cfg.DataDir,
+		RelayAddr: a.cfg.RelayAddr, STUNAddr: a.cfg.STUNAddr,
+		WAN: a.cfg.WAN, DERPMapURL: a.cfg.DERPMapURL, RegionID: a.cfg.RegionID,
+		Logf: a.debugf,
+	})
+	if err != nil {
+		a.mu.Unlock()
+		return fmt.Errorf("agent: tunnel: %w", err)
+	}
+	a.node = node
+	a.mu.Unlock()
+	if ln := node.LANListener(); ln != nil {
+		go a.serveTunnel(sshserver.OriginTunnelLAN, ln)
+	}
+	if a.cfg.WAN {
+		go func() {
+			ln, err := node.ListenWAN(ctx)
+			if err != nil {
+				return // closed, or the agent is stopping
+			}
+			a.logf("agent %s: serving SSH through the public relay", a.name)
+			a.serveTunnel(sshserver.OriginTunnelWAN, ln)
+		}()
+	}
+	return nil
+}
+
+// serveTunnel serves SSH on a tunnel's listener until it closes.
+func (a *Agent) serveTunnel(origin sshserver.Origin, ln net.Listener) {
+	if err := a.ssh.Serve(origin, ln); err != nil && !errors.Is(err, gliderssh.ErrServerClosed) {
+		a.logf("agent %s: tunnel %s ended: %v", a.name, origin, err)
+	}
+}
+
+// DiscoverAddr is the address discovery probes are answered on, once Run
+// has started the responder.
+func (a *Agent) DiscoverAddr() net.Addr {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.discover
+}
+
+// startDiscovery answers LAN probes. It listens on every interface unless
+// told otherwise: probes arrive as broadcasts, which a socket bound to a
+// single address does not get.
+func (a *Agent) startDiscovery(ctx context.Context) error {
+	mode := a.cfg.DiscoverMode
+	if mode == "" {
+		mode = discover.ModeOpen
+	}
+	opts := []discover.ResponderOption{discover.WithLogf(a.logf)}
+	if a.cfg.DiscoverMulticast {
+		opts = append(opts, discover.WithMulticast())
+	}
+	r, err := discover.NewResponder(discoveryIdentity{a}, mode, opts...)
+	if err != nil {
+		return err
+	}
+	if err := r.Listen(net.JoinHostPort(a.cfg.DiscoverBind, fmt.Sprint(a.cfg.DiscoverPort))); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.responder, a.discover = r, r.Addr()
+	a.mu.Unlock()
+	go func() {
+		if err := r.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			a.logf("agent %s: discovery ended with %v", a.name, err)
+		}
+	}()
+	return nil
+}
+
+// stopDiscovery closes the responder.
+func (a *Agent) stopDiscovery() {
+	a.mu.Lock()
+	r := a.responder
+	a.responder, a.discover = nil, nil
+	a.mu.Unlock()
+	if r != nil {
+		r.Close() //nolint:errcheck // stopping
+	}
+}
+
+// discoveryIdentity is what the discovery responder says about this device.
+type discoveryIdentity struct {
+	a *Agent
+}
+
+func (d discoveryIdentity) Describe() discover.Device {
+	a := d.a
+	lan, tun := a.lanInfo(), a.tunnelInfo()
+	return discover.Device{
+		ID: a.identity.ID(), Name: a.name, OS: runtime.GOOS, Arch: runtime.GOARCH, Ver: a.version(),
+		SSH: lan.SSHPort, DERP: lan.DERPPort, STUN: lan.STUNPort, DERPCert: tun.DERPCert,
+		HK: a.HostKeyFingerprint(), LANMode: lan.LANMode,
+	}
+}
+
+func (d discoveryIdentity) PairingOpen() bool { return d.a.clients.PairingWindowOpen() }
+
+func (d discoveryIdentity) Enrolled(fp [32]byte) bool { return d.a.clients.Enrolled(fp) }
+
 // Close stops everything the agent serves and waits for its tasks to end.
 func (a *Agent) Close() {
+	a.stopDiscovery()
 	a.stopControl()
+	a.mu.Lock()
+	node := a.node
+	a.node, a.addr = nil, nil
+	a.mu.Unlock()
+	if node != nil {
+		node.Close() //nolint:errcheck // ends the tunnel listeners too
+	}
 	a.ssh.Close()   //nolint:errcheck // closing a closed server reports nothing useful
 	a.tasks.Close() //nolint:errcheck
 	a.audit.Close() //nolint:errcheck
@@ -216,8 +428,8 @@ func (a *Agent) tailpawSubsystem(sess gliderssh.Session) {
 	conn.Handle(protocol.MethodDeviceInfo, func(context.Context, json.RawMessage) (any, error) {
 		return a.deviceInfo(access), nil
 	})
-	conn.Handle(protocol.MethodDeviceEnroll, func(_ context.Context, raw json.RawMessage) (any, error) {
-		return a.deviceEnroll(access, raw)
+	conn.Handle(protocol.MethodDeviceEnroll, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return a.deviceEnroll(ctx, access, raw)
 	})
 	conn.Handle(protocol.MethodDevicePairOpen, func(_ context.Context, raw json.RawMessage) (any, error) {
 		return a.devicePairOpen(access, raw)
@@ -245,18 +457,28 @@ func (a *Agent) ping(context.Context, json.RawMessage) (any, error) {
 	return protocol.PingResult{ServerTime: time.Now(), Version: a.version(), Protocol: protocol.Version}, nil
 }
 
+// tunnelStatus is what the tunnel layer says about itself right now.
+func (a *Agent) tunnelStatus() tunnel.Status {
+	node := a.Tunnel()
+	if node == nil {
+		return tunnel.Status{ID: a.identity.ID()}
+	}
+	return node.Status()
+}
+
 // tunnelInfo describes the tunnels, or their absence.
 func (a *Agent) tunnelInfo() protocol.TunnelInfo {
-	if a.cfg.Tunnel == nil {
-		return protocol.TunnelInfo{}
+	st := a.tunnelStatus()
+	return protocol.TunnelInfo{
+		WANAddr: st.WANAddr, LANAddr: st.LANAddr, WANReady: st.WANReady, LANReady: st.LANReady,
+		DERPCert: st.DERPCert, WANError: st.WANError,
 	}
-	return a.cfg.Tunnel.Info()
 }
 
 // deviceInfo describes the device for the client.
 func (a *Agent) deviceInfo(access sshserver.Access) protocol.DeviceInfo {
 	info := protocol.DeviceInfo{
-		Name: a.name, HostKey: a.HostKeyFingerprint(),
+		Name: a.name, ID: a.identity.ID(), HostKey: a.HostKeyFingerprint(),
 		OS: runtime.GOOS, Arch: runtime.GOARCH, Version: a.version(),
 		Hostname: hostname(), PairedAs: access.Client, Tunnel: a.tunnelInfo(),
 	}
@@ -283,33 +505,40 @@ func (a *Agent) deviceInfo(access sshserver.Access) protocol.DeviceInfo {
 // lanInfo is how the device can be reached on its own network.
 func (a *Agent) lanInfo() protocol.LANInfo {
 	lan := protocol.LANInfo{IPs: lanIPs(), LANMode: protocol.LANModeOff}
-	direct := a.cfg.SSHPort >= 0
-	if direct {
-		if addr := a.Addr(); addr != nil {
-			if _, port, err := net.SplitHostPort(addr.String()); err == nil {
-				lan.SSHPort, _ = atoi(port)
-			}
-		}
+	if port := a.sshPort(); port != 0 {
+		lan.SSHPort = port
 	}
-	tunnel := false
-	if a.cfg.Tunnel != nil {
-		t := a.cfg.Tunnel.LAN()
-		lan.DERPPort, lan.STUNPort = t.DERPPort, t.STUNPort
-		tunnel = t.LANMode == protocol.LANModeBoth || t.LANMode == protocol.LANModeTunnel
-	}
+	st := a.tunnelStatus()
+	lan.DERPPort, lan.STUNPort = st.DERPPort, st.STUNPort
 	switch {
-	case direct && tunnel:
+	case lan.SSHPort != 0 && st.LANAddr != "":
 		lan.LANMode = protocol.LANModeBoth
-	case direct:
+	case lan.SSHPort != 0:
 		lan.LANMode = protocol.LANModeDirect
-	case tunnel:
+	case st.LANAddr != "":
 		lan.LANMode = protocol.LANModeTunnel
 	}
 	return lan
 }
 
-// deviceEnroll enrolls a key on behalf of a pairing-code session.
-func (a *Agent) deviceEnroll(access sshserver.Access, raw json.RawMessage) (any, error) {
+// sshPort is the port of the direct SSH listener, 0 with no listener.
+func (a *Agent) sshPort() int {
+	addr := a.Addr()
+	if addr == nil {
+		return 0
+	}
+	_, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return 0
+	}
+	n, _ := atoi(port)
+	return n
+}
+
+// deviceEnroll enrolls a key on behalf of a pairing-code session. The code
+// got the session this far; whether the key is enrolled is the device's
+// operator's say, who is shown its fingerprint.
+func (a *Agent) deviceEnroll(ctx context.Context, access sshserver.Access, raw json.RawMessage) (any, error) {
 	if !access.EnrollAllowed() {
 		return nil, protocol.NewError(protocol.CodeForbidden, "device.enroll is only for a session authenticated with a pairing code")
 	}
@@ -324,15 +553,29 @@ func (a *Agent) deviceEnroll(access sshserver.Access, raw json.RawMessage) (any,
 	if err := clients.ValidName(req.Name); err != nil {
 		return nil, protocol.NewError(protocol.CodeInvalidParams, "name: %v", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, enrollConfirmTimeout)
+	defer cancel()
+	switch a.clients.DecideEnroll(ctx, clients.EnrollRequest{
+		Name: req.Name, Fingerprint: ssh.FingerprintSHA256(pub), PublicKey: pub, Remote: access.Remote,
+	}) {
+	case clients.EnrollUnattended:
+		return nil, protocol.NewError(protocol.CodePairingRequired,
+			"nobody at the device confirmed this key; on it, run `tailpaw agent pair` and stay there to approve it, or `tailpaw agent pair --yes` to approve every key with the code")
+	case clients.EnrollRefused:
+		a.audit.Log(audit.Event{Type: "enroll", Outcome: "denied", Origin: access.Origin.String(), User: access.User, Key: ssh.FingerprintSHA256(pub), Detail: "refused on the device"}) //nolint:errcheck
+		return nil, protocol.NewError(protocol.CodeForbidden, "the device's operator did not approve this key")
+	}
 	c, err := a.clients.Add(pub, req.Name, "pairing")
 	if err != nil {
 		return nil, protocol.NewError(protocol.CodeInternalError, "enrolling the key: %v", err)
 	}
-	a.audit.Log(audit.Event{Type: "enroll", Outcome: "ok", Origin: access.Origin.String(), User: access.User, Client: c.Name, Key: c.Fingerprint, Detail: "pairing code"}) //nolint:errcheck
-	return protocol.DeviceEnrollResult{HostKey: a.HostKeyFingerprint(), Tunnel: a.tunnelInfo()}, nil
+	a.audit.Log(audit.Event{Type: "enroll", Outcome: "ok", Origin: access.Origin.String(), User: access.User, Client: c.Name, Key: c.Fingerprint, Detail: "pairing code, approved on the device"}) //nolint:errcheck
+	return protocol.DeviceEnrollResult{Name: c.Name, HostKey: a.HostKeyFingerprint(), Tunnel: a.tunnelInfo()}, nil
 }
 
 // devicePairOpen opens a pairing window on behalf of an enrolled client.
+// The client is enrolled, so a key it vouches for with the code needs no
+// further confirmation.
 func (a *Agent) devicePairOpen(access sshserver.Access, raw json.RawMessage) (any, error) {
 	if access.Level != sshserver.AccessFull {
 		return nil, protocol.NewError(protocol.CodeForbidden, "device.pair_open requires an enrolled key")
@@ -346,6 +589,7 @@ func (a *Agent) devicePairOpen(access sshserver.Access, raw json.RawMessage) (an
 	}
 	window := time.Duration(req.Minutes) * time.Minute
 	_, expires := a.clients.OpenPairing(window, min(5*time.Minute, window))
+	a.clients.SetApprover(clients.ApproveAll{})
 	a.audit.Log(audit.Event{Type: "pairing", Outcome: "ok", Origin: access.Origin.String(), User: access.User, Client: access.Client, Detail: fmt.Sprintf("window open for %d minutes", req.Minutes)}) //nolint:errcheck
 	return protocol.PairOpenResult{ExpiresAt: expires}, nil
 }

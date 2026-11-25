@@ -64,6 +64,7 @@ func device(name, id string) Device {
 // sameDevice compares two entries, times by the moment they name.
 func sameDevice(a, b Device) bool {
 	return a.Name == b.Name && a.ID == b.ID && a.HostKey == b.HostKey && a.WANAddr == b.WANAddr &&
+		a.LANAddr == b.LANAddr && a.Hostname == b.Hostname &&
 		a.SSHPort == b.SSHPort && a.DERPPort == b.DERPPort && a.STUNPort == b.STUNPort && a.DERPCert == b.DERPCert &&
 		slices.Equal(a.LANIPs, b.LANIPs) && a.LastPath == b.LastPath && a.RTTMS == b.RTTMS &&
 		a.PairedAt.Equal(b.PairedAt) && a.LastOK.Equal(b.LastOK)
@@ -280,6 +281,23 @@ func TestPutValidation(t *testing.T) {
 	if err := r.Put(alpha); err != nil {
 		t.Errorf("Put of the same device again: %v", err)
 	}
+	// A device that has no public relay yet, paired on a LAN without
+	// internet access, is stored on the strength of its LAN relay address.
+	lanOnly := device("beta", "bb")
+	lanOnly.WANAddr, lanOnly.LANAddr = "", "tclan"+strings.Repeat("bb", 20)
+	lanOnly.Hostname = "beta-box"
+	if err := r.Put(lanOnly); err != nil {
+		t.Fatalf("Put of a device with only a LAN address: %v", err)
+	}
+	if got, _ := r.Get("beta"); !sameDevice(got, lanOnly) || got.BaseAddr() != lanOnly.LANAddr {
+		t.Errorf("a LAN-only device came back as %+v", got)
+	}
+	if got, _ := r.Get("alpha"); got.BaseAddr() != alpha.WANAddr {
+		t.Errorf("BaseAddr of a device with a public address = %q", got.BaseAddr())
+	}
+	if (Device{}).BaseAddr() != "" {
+		t.Error(`BaseAddr of a zero Device is not ""`)
+	}
 	// An empty id takes no part in the check: two such devices coexist,
 	// and neither is found by id.
 	bare := device("beta", "bb")
@@ -407,6 +425,40 @@ func TestTouch(t *testing.T) {
 	if want := []string{"192.168.1.26", "192.168.1.25", "192.168.1.24", "192.168.1.23", "192.168.1.22", "192.168.1.21", "192.168.1.20", "192.168.1.10"}; !slices.Equal(got.LANIPs, want) {
 		t.Errorf("LANIPs = %v, want %v", got.LANIPs, want)
 	}
+}
+
+func TestNoteLAN(t *testing.T) {
+	r, path := openFile(t)
+	if err := r.Put(device("alpha", "aa")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.NoteLAN("beta", "192.168.1.5"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("NoteLAN of an unknown device = %v", err)
+	}
+	// A discovery announce says where a device is, not that it admitted
+	// this tool: LastOK stays as it was.
+	if err := r.NoteLAN("alpha", "192.168.1.5", "not an address", "192.168.1.6"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.Get("alpha")
+	if !slices.Equal(got.LANIPs, []string{"192.168.1.5", "192.168.1.6"}) || !got.LastOK.IsZero() || got.LastPath != "" {
+		t.Errorf("after NoteLAN: %+v", got)
+	}
+	before, _ := os.ReadFile(path)
+	if err := r.NoteLAN("alpha", "192.168.1.5"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := r.Get("alpha"); !slices.Equal(got.LANIPs, []string{"192.168.1.5", "192.168.1.6"}) {
+		t.Errorf("NoteLAN moved an address that was already first: %v", got.LANIPs)
+	}
+	// A later contact still puts its address first.
+	if err := r.Touch("alpha", Update{LANIP: "192.168.1.6"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := r.Get("alpha"); !slices.Equal(got.LANIPs, []string{"192.168.1.6", "192.168.1.5"}) || !got.LastOK.Equal(t0) {
+		t.Errorf("after NoteLAN and Touch: %+v", got)
+	}
+	_ = before
 }
 
 func TestRemove(t *testing.T) {

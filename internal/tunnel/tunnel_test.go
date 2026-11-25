@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"runtime"
 	"sort"
@@ -26,8 +25,6 @@ import (
 // echoPort is the tunnel port the echo servers in these tests listen on. It
 // is the port the real agent serves SSH on.
 const echoPort = 22
-
-var loopback = netip.MustParseAddr("127.0.0.1")
 
 // testLogf returns a logger that buffers output and dumps it when the test
 // fails. With TAILPAW_TEST_LOGS=1 it also writes through immediately, which
