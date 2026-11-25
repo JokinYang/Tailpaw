@@ -301,6 +301,26 @@ func (s *Server) resolve(ctx gliderssh.Context) (authLevel, string) {
 	return authFull, c.Name
 }
 
+// mayGetFull reports whether the connection is, or is going to be,
+// authenticated with an enrolled key, without enrolling anything. It is for
+// decisions that have to be made before the connection opens a session,
+// which is when resolve does the enrolling; a connection that asks for a
+// terminal and then never opens a session must not leave a key behind.
+//
+// A key admitted provisionally counts: it is there because it came through
+// the tunnel while enrollment was open, which is exactly what resolve will
+// accept from it. Whether that is still true when the session comes is
+// resolve's to say, and handleSession asks it before running anything.
+func mayGetFull(ctx gliderssh.Context) bool {
+	ctx.Lock()
+	defer ctx.Unlock()
+	if lvl, _ := ctx.Value(ctxKeyAuth).(authLevel); lvl != authNone {
+		return lvl == authFull
+	}
+	key, ok := ctx.Value(ctxKeyPending).(gossh.PublicKey)
+	return ok && key != nil
+}
+
 // truncate shortens s to at most n bytes without cutting a character.
 func truncate(s string, n int) string {
 	if len(s) <= n {

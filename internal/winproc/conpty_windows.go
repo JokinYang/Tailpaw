@@ -4,6 +4,7 @@ package winproc
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sync"
 
@@ -19,9 +20,12 @@ var procCreatePseudoConsole = kernel32.NewProc("CreatePseudoConsole")
 type conPTY struct {
 	inWrite *os.File // the attached process reads its input from here
 	outRead *os.File // the attached process's output
-	hpc     windows.Handle
-	mu      sync.Mutex // guards hpc and closed: Resize races Close
-	closed  bool
+	// outTaken says a caller holds the output and reads it to the end,
+	// and so is the one to close it; see output.
+	outTaken bool
+	hpc      windows.Handle
+	mu       sync.Mutex // guards hpc, closed and outTaken: Resize and output race Close
+	closed   bool
 }
 
 // newConPTY creates a pseudoconsole of the given size.
@@ -78,15 +82,63 @@ func (c *conPTY) Resize(cols, rows int) error {
 	return windows.ResizePseudoConsole(c.hpc, windows.Coord{X: int16(cols), Y: int16(rows)})
 }
 
-// Close releases everything: the pseudoconsole first, so that a reader of
-// the output pipe sees EOF, then the pipes we still hold.
+// Close releases everything: the pseudoconsole first, then the input pipe
+// we still hold. The output pipe is left to whoever reads it, see output.
+// If nobody ever took the output, there is no reader to close it, and it
+// is closed here.
 func (c *conPTY) Close() {
 	c.mu.Lock()
 	if !c.closed {
+		// Closing the pseudoconsole ends its console host, but only once
+		// the host has written everything the programs on the console
+		// produced: the host's last words come after the program exits,
+		// and this call is what waits for them. What was written stays
+		// readable until the reader has drained the pipe and seen its end.
 		windows.ClosePseudoConsole(c.hpc)
 		c.closed = true
 	}
+	outRead := c.outRead
+	if c.outTaken {
+		outRead = nil
+	}
 	c.mu.Unlock()
 	c.inWrite.Close()
-	c.outRead.Close()
+	if outRead != nil {
+		outRead.Close()
+	}
+}
+
+// output is the caller's end of the console's output: the read end of the
+// pipe, which closes itself once it has been read to the end. Taking it
+// makes the caller responsible for reading it: the pipe is not closed
+// under a reader, which would take the tail of the output with it.
+func (c *conPTY) output() io.ReadCloser {
+	c.mu.Lock()
+	c.outTaken = true
+	c.mu.Unlock()
+	return &consoleOutput{f: c.outRead}
+}
+
+// consoleOutput is the output pipe's read end, which closes itself at the
+// end of the stream or on any error, since nothing can follow either.
+type consoleOutput struct {
+	f       *os.File
+	once    sync.Once
+	closeEr error
+}
+
+// Read is the pipe's read. The handle is closed with the error, so that
+// a reader that reads until the end leaves nothing behind.
+func (o *consoleOutput) Read(p []byte) (int, error) {
+	n, err := o.f.Read(p)
+	if err != nil {
+		o.Close() //nolint:errcheck // the stream is over either way
+	}
+	return n, err
+}
+
+// Close closes the pipe's read end. It is safe to call more than once.
+func (o *consoleOutput) Close() error {
+	o.once.Do(func() { o.closeEr = o.f.Close() })
+	return o.closeEr
 }

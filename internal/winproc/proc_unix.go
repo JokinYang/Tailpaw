@@ -133,6 +133,13 @@ func (p *proc) consoleOut() io.ReadCloser {
 	return nil
 }
 
+// endOutput has nothing to do here: a terminal's output is the program's
+// own, and it ends on its own once nothing holds the terminal, with the
+// hangup of the terminal as the reader's last read. Closing the master
+// now, under a reader, would take what the program wrote and the reader
+// has not come to yet.
+func (p *proc) endOutput() {}
+
 func (p *proc) wholeTree() bool { return true }
 
 func (p *proc) resize(cols, rows int) error {

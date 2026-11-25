@@ -371,7 +371,8 @@ func (t *Task) wait(proc *winproc.Process) {
 	if t.timer != nil {
 		t.timer.Stop()
 	}
-	proc.Kill() //nolint:errcheck // ends whatever is left, which also releases the streams
+	proc.Kill()      //nolint:errcheck // ends whatever is left, which also releases the streams
+	proc.EndOutput() // a terminal gives up its last output only to this
 	t.waitPumps(drainGrace)
 	proc.Close()
 

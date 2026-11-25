@@ -20,7 +20,7 @@ import (
 // Exit codes the server reports on its own account, as OpenSSH does.
 const (
 	exitSpawnError = 127 // the command could not be started
-	exitTooLong    = 126 // the command is longer than the server will run
+	exitTooLong    = 126 // the command is longer than the server will run, or the session found no room
 )
 
 // maxCommandBytes caps the command line of an ordinary SSH session. The
@@ -34,7 +34,7 @@ const maxCommandBytes = 8 << 10
 // for it forever.
 const drainGrace = 2 * time.Second
 
-// handleSession serves one session channel that runs a command.
+// handleSession serves one session channel that runs a command or a shell.
 //
 // A session that is not allowed is accepted and then ends with a message on
 // stderr and a failing exit status, which every client understands; a
@@ -43,18 +43,40 @@ const drainGrace = 2 * time.Second
 // ends before it could do anything.
 func (s *Server) handleSession(sess gliderssh.Session) {
 	lvl, client := s.resolve(sess.Context())
+	pty, winch, hasPty := sess.Pty()
 	switch {
 	case lvl == authNone:
 		// A key that was not enrolled on the spot, which on this device
 		// past its first day takes the device's approval.
 		s.refuse(sess, client, "the device refused this key: it is not enrolled, and was not approved")
-	case sess.RawCommand() == "":
+		return
+	case sess.RawCommand() == "" && !hasPty:
+		// A shell with no terminal has nothing to run: it would read a
+		// pipe nobody writes to and exit at once.
 		s.refuse(sess, client, "interactive shells are not available yet; run a command instead")
+		return
 	case lvl != authFull:
 		s.refuse(sess, client, "this connection was authenticated with a pairing code and may only enroll a key, through the tailpaw subsystem")
-	default:
-		s.runCommand(sess, client)
+		return
 	}
+	if !s.slots.acquire() {
+		s.refuseOverCap(sess, client)
+		return
+	}
+	defer s.slots.release()
+	if hasPty {
+		s.runTerminal(sess, client, pty, winch)
+		return
+	}
+	s.runCommand(sess, client)
+}
+
+// refuseOverCap ends a session that found every slot taken. The code is the
+// one OpenSSH uses for a command it will not run, as for an over-long one.
+func (s *Server) refuseOverCap(sess gliderssh.Session, client string) {
+	reason := fmt.Sprintf("too many sessions are running; the limit is %d", s.opts.MaxSessions)
+	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: reason}))
+	s.finish(sess, audit.Event{}, "tailpaw: "+reason, exitTooLong)
 }
 
 // serveSubsystem serves the named subsystem on a session channel. It is
@@ -202,7 +224,7 @@ func (s *Server) runCommand(sess gliderssh.Session, client string) {
 		return
 	}
 	defer proc.Close()
-	ctx := sess.Context()
+	gone := sessionGone(sess)
 
 	// Whatever the client sends, until it closes its side.
 	go func() {
@@ -219,7 +241,7 @@ func (s *Server) runCommand(sess gliderssh.Session, client string) {
 		defer sess.Signals(nil)
 		for {
 			select {
-			case <-ctx.Done():
+			case <-gone:
 				proc.Kill() //nolint:errcheck
 				return
 			case sig, ok := <-sigs:

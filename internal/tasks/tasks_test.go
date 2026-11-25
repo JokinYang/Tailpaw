@@ -262,16 +262,21 @@ func TestWaitOutputLongPolls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// "a" may arrive in pieces; collect until the whole line is there.
+	// The first line may arrive in pieces, the line ending on its own; what
+	// is waited for is the whole line, so that the idle wait that follows
+	// starts when nothing more is due for a while.
 	var got []byte
 	off := int64(0)
-	for norm(got) != "a" {
+	for !bytes.ContainsRune(got, '\n') {
 		c, err := task.WaitOutput(ctx, Stdout, off)
 		if err != nil || c.EOF {
 			t.Fatalf("waiting for the first line: %+v, %v (got %q)", c, err, got)
 		}
 		got = append(got, c.Data...)
 		off = c.Next
+	}
+	if norm(got) != "a" {
+		t.Fatalf("first line = %q, want a", got)
 	}
 	// Nothing arrives for a while: the wait ends with the context.
 	short, cancelShort := context.WithTimeout(ctx, 150*time.Millisecond)

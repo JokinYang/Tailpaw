@@ -107,7 +107,7 @@ func (p *proc) consoleOut() io.ReadCloser {
 	if c == nil {
 		return nil
 	}
-	return c.outRead
+	return c.output()
 }
 
 func (p *proc) resize(cols, rows int) error {
@@ -166,8 +166,7 @@ func start(o Options) (*proc, error) {
 	}
 	defer attrs.Delete()
 
-	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NEW_PROCESS_GROUP |
-		windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)
+	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)
 	si := &windows.StartupInfoEx{
 		// STARTF_USESTDHANDLES with the handles left NULL keeps a console
 		// child from inheriting this process's console handles; without it
@@ -191,6 +190,13 @@ func start(o Options) (*proc, error) {
 		}
 	} else {
 		inherit = true
+		// A pipe child goes in a process group of its own, so that a Ctrl-C
+		// this process receives is not also delivered to it. A child on a
+		// terminal must not have that: a new group is switched off to
+		// Ctrl-C by the system, and an interrupt typed on the terminal is
+		// exactly what the program on it has to receive (measured: with the
+		// flag, the byte for Ctrl-C never reaches the program).
+		flags |= windows.CREATE_NEW_PROCESS_GROUP
 		var inR, outW, errW windows.Handle
 		if o.Stdin {
 			var inW windows.Handle
@@ -293,6 +299,22 @@ func (p *proc) kill() error {
 	return windows.TerminateProcess(h, 1)
 }
 
+// endOutput closes the terminal of a console child, which is what makes
+// its output end: the console host then writes its last words and gives up
+// the pipe. The output stays readable to its end (see conPTY.output). The
+// terminal is taken under the lock, so that a Resize called concurrently
+// sees it gone rather than closing what was just closed, and close finds
+// nothing left to close.
+func (p *proc) endOutput() {
+	p.mu.Lock()
+	console := p.console
+	p.console = nil
+	p.mu.Unlock()
+	if console != nil {
+		console.Close()
+	}
+}
+
 func (p *proc) close() error {
 	// Take the handles away under the lock, so that a method called
 	// concurrently, a Resize or a Kill, sees them gone rather than using
@@ -302,8 +324,8 @@ func (p *proc) close() error {
 	p.console, p.job, p.procHandle = nil, 0, 0
 	p.mu.Unlock()
 
-	// Closing the pseudoconsole lets conhost release the output pipe, so a
-	// reader of ConsoleOut sees EOF.
+	// The terminal is still here unless EndOutput closed it. Closing it
+	// now ends the console, and whatever still runs on it.
 	if console != nil {
 		console.Close()
 	}

@@ -4,8 +4,7 @@ package winproc
 
 import (
 	"bytes"
-	"errors"
-	"os"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,6 +130,9 @@ func TestLeftoverEndsOnClose(t *testing.T) {
 
 // TestConPTY checks the pseudoconsole path: the same suspended start, job
 // assignment and resume, with a console instead of pipes.
+//
+// The output is read in the background for the whole test: its pipe takes
+// no deadlines, and its end comes with EndOutput.
 func TestConPTY(t *testing.T) {
 	p, err := Start(Options{
 		Args:    []string{"cmd.exe", "/d", "/q", "/c", "echo tailpaw-pty-ok& exit 7"},
@@ -140,35 +142,21 @@ func TestConPTY(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer p.Close()
-	if p.Stdout() != nil || p.ConsoleOut() == nil {
+	if p.Stdout() != nil || p.ConsoleOut() == nil || p.ConsoleIn() == nil {
 		t.Fatalf("a console child must have console streams, not pipes")
 	}
 	if !p.WholeTree() {
 		t.Errorf("a console child is not in the job")
 	}
-
-	out, ok := p.ConsoleOut().(*os.File)
-	if !ok {
-		t.Fatalf("ConsoleOut is %T, want *os.File for deadlines", p.ConsoleOut())
+	type read struct {
+		data []byte
+		err  error
 	}
-	var buf bytes.Buffer
-	deadline := time.Now().Add(20 * time.Second)
-	for !bytes.Contains(buf.Bytes(), []byte("tailpaw-pty-ok")) {
-		if time.Now().After(deadline) {
-			t.Fatalf("no marker in the console output; got %q", buf.String())
-		}
-		out.SetReadDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck // deadlines on pipes always succeed
-		chunk := make([]byte, 4096)
-		n, err := out.Read(chunk)
-		buf.Write(chunk[:n])
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			continue
-		}
-		if err != nil {
-			t.Fatalf("reading console output: %v", err)
-		}
-	}
-	t.Logf("console output: %q", strings.TrimSpace(buf.String()))
+	readDone := make(chan read, 1)
+	go func() {
+		data, err := io.ReadAll(p.ConsoleOut())
+		readDone <- read{data, err}
+	}()
 
 	if err := p.Resize(100, 40); err != nil {
 		t.Errorf("Resize: %v", err)
@@ -183,6 +171,67 @@ func TestConPTY(t *testing.T) {
 	if code != 7 {
 		t.Errorf("exit code = %d, want 7", code)
 	}
+	// The order for a child on a terminal: Wait, Kill, EndOutput, then the
+	// output is read to its end.
+	p.Kill() //nolint:errcheck // nothing is left
+	p.EndOutput()
+	select {
+	case r := <-readDone:
+		if r.err != nil {
+			t.Fatalf("reading the console output: %v", r.err)
+		}
+		// The last line is the console host's to write, after the program
+		// has exited: it is there, and it is whole.
+		if !bytes.Contains(r.data, []byte("tailpaw-pty-ok\r\n")) {
+			t.Errorf("the console output lost its last line: %q", r.data)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the console output did not end after EndOutput")
+	}
+}
+
+// TestConPTYCtrlCReachesProgram is Ctrl-C on a terminal: the byte written to
+// the console's input is what a key press is, and the program on the
+// console is interrupted by it.
+//
+// This used not to work. A child was started in a process group of its own,
+// for the sake of pipe children, and a new group is switched off to Ctrl-C
+// by the system; the interrupt never arrived. A child on a terminal is not
+// started that way any more.
+func TestConPTYCtrlCReachesProgram(t *testing.T) {
+	p, err := Start(Options{
+		CommandLine: `cmd.exe /d /c "ping -n 120 127.0.0.1 >nul"`,
+		Console:     &ConsoleOptions{Cols: 80, Rows: 24},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Close()
+	go io.Copy(io.Discard, p.ConsoleOut()) //nolint:errcheck // the output is not what is looked at
+	exited := make(chan int, 1)
+	go func() {
+		code, _ := p.Wait()
+		exited <- code
+	}()
+	// Long enough for the program to be the one on the console, rather
+	// than the shell that is about to start it.
+	select {
+	case code := <-exited:
+		t.Fatalf("the command exited with %d before any interrupt", code)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	started := time.Now()
+	if _, err := p.ConsoleIn().Write([]byte("\x03")); err != nil {
+		t.Fatalf("writing Ctrl-C: %v", err)
+	}
+	select {
+	case code := <-exited:
+		t.Logf("the program ended %v after Ctrl-C, with status %d", time.Since(started).Round(time.Millisecond), code)
+	case <-time.After(10 * time.Second):
+		p.Kill() //nolint:errcheck // let the test end
+		t.Fatal("Ctrl-C did not reach the program")
+	}
+	p.EndOutput()
 }
 
 // TestNoWindowChildsEnvironment checks that a child started without a

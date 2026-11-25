@@ -63,7 +63,14 @@ type ConsoleOptions struct {
 // the main process exits, but the streams only reach EOF once nothing in
 // the tree holds them any more, and a process the command left behind does.
 // So the order that always works is Wait, Kill (which then only ends what
-// is left), read to EOF, Close.
+// is left), EndOutput, read to EOF, Close.
+//
+// EndOutput is what makes the order the same for a child on a terminal,
+// whose output is the terminal's rather than the program's. On Windows the
+// terminal has its last words after the program has exited and gives them
+// up only when it is closed, so EndOutput closes it there: the output
+// stays readable until it has been read to the end. Everywhere else
+// EndOutput does nothing, and the streams end on their own.
 type Process struct {
 	impl      *proc
 	closeOnce sync.Once
@@ -94,10 +101,11 @@ func (p *Process) Stdout() io.ReadCloser { return p.impl.stdout() }
 func (p *Process) Stderr() io.ReadCloser { return p.impl.stderr() }
 
 // ConsoleIn and ConsoleOut are the pseudoconsole's streams, or nil for a pipe
-// child and once the process has been closed. Both are *os.File. A reader of
-// ConsoleOut can bound its reads with deadlines on Unix, where the end of the
-// output is an error rather than EOF, the hangup of the terminal. On Windows
-// these pipes support no deadlines.
+// child and once the process has been closed. Take them right after Start:
+// after EndOutput there is no ConsoleOut to take. A reader of ConsoleOut
+// can bound its reads with deadlines on Unix, where the end of the output
+// is an error rather than EOF, the hangup of the terminal. On Windows
+// these pipes support no deadlines, and their end is EOF.
 func (p *Process) ConsoleIn() io.WriteCloser { return p.impl.consoleIn() }
 func (p *Process) ConsoleOut() io.ReadCloser { return p.impl.consoleOut() }
 
@@ -111,6 +119,12 @@ func (p *Process) Wait() (int, error) { return p.impl.wait() }
 // Kill ends the whole process tree and reports whether it could. It is
 // harmless to call more than once.
 func (p *Process) Kill() error { return p.impl.kill() }
+
+// EndOutput lets the output streams reach their end, for a process that
+// has exited and whose tree has been killed: call it after Wait and Kill,
+// then read each stream to EOF, then Close. See Process for when it does
+// something. It is harmless to call more than once.
+func (p *Process) EndOutput() { p.impl.endOutput() }
 
 // WholeTree reports whether Kill reaches the whole tree. It is false only
 // when the child could not be put in a job, in which case Kill reaches the
