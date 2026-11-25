@@ -58,15 +58,17 @@ type Prober struct {
 // this machine is reported twice, once from its loopback address and once
 // from its LAN address.
 type Result struct {
-	Device Device
-	// Source is where the announce came from: the device's address and
-	// the port discovery is served on.
-	Source netip.AddrPort
+	Device Device `json:"device"`
+	// Source is where the device is. For a probe sent to one address it is
+	// that address, wherever the announce came from; for a broadcast or a
+	// multicast, the address the announce came from.
+	Source netip.AddrPort `json:"source"`
 	// Via says how the device was reached. When several probes reached it,
 	// it is that of the first announce.
-	Via string
-	// RTT is the fastest round trip of the probes that reached it.
-	RTT time.Duration
+	Via string `json:"via,omitempty"`
+	// RTT is the fastest round trip of the probes that reached it, in
+	// nanoseconds.
+	RTT time.Duration `json:"rtt_ns"`
 }
 
 // Probe sends the probes and collects announces for Timeout. Only announces
@@ -126,9 +128,15 @@ func (p *Prober) Probe(ctx context.Context, keyFP [32]byte) ([]Result, error) {
 	})
 	defer stop()
 
-	var wg sync.WaitGroup
+	// Where every socket sends is worked out before any of them starts.
+	// Working out a socket's destinations may add to the round's nonces,
+	// and a socket that has started reads them as announces come back.
 	for _, s := range socks {
 		s.dests = s.destinations(port, p.Multicast, hints, run.nonces)
+	}
+
+	var wg sync.WaitGroup
+	for _, s := range socks {
 		wg.Add(1)
 		go func(s *probeSock) {
 			defer wg.Done()
@@ -165,23 +173,52 @@ type probeSock struct {
 	dests     []probeDest
 }
 
-// nonces holds this round's probe nonces. Each way of reaching a device has
-// its own, and an announce echoes the one of the probe that caused it: that
-// is what tells a reply to a unicast probe from a reply to a broadcast sent
-// at the same moment to the same device.
+// nonces holds this round's probe nonces. Every place a probe is sent to
+// one address at a time has a nonce of its own, and so has each way of
+// reaching every device at once, and an announce echoes the nonce of the
+// probe that caused it. That tells a reply to one probe from a reply to
+// another sent at the same moment; and for a probe sent to one address,
+// it says which address was answered, which is not always where the reply
+// came from.
+//
+// The maps are written while the sockets' destinations are worked out and
+// not after: from then on every socket's goroutine reads them. (Written to
+// while one reads: the race detector found it, and a Go map does not
+// survive it.)
 type nonces struct {
 	byVia   map[string][16]byte
-	byNonce map[[16]byte]string
+	byDest  map[netip.AddrPort][16]byte
+	byNonce map[[16]byte]aim
+}
+
+// aim is what a probe was sent to: how, and for one sent to one address,
+// where.
+type aim struct {
+	via  string
+	dest netip.AddrPort // set for ViaUnicast
 }
 
 func newNonces() nonces {
-	n := nonces{byVia: map[string][16]byte{}, byNonce: map[[16]byte]string{}}
-	for _, via := range []string{ViaUnicast, ViaBroadcast, ViaMulticast} {
+	n := nonces{byVia: map[string][16]byte{}, byDest: map[netip.AddrPort][16]byte{}, byNonce: map[[16]byte]aim{}}
+	for _, via := range []string{ViaBroadcast, ViaMulticast} {
 		nonce := NewNonce()
 		n.byVia[via] = nonce
-		n.byNonce[nonce] = via
+		n.byNonce[nonce] = aim{via: via}
 	}
 	return n
+}
+
+// forDest is the nonce of the probe sent to ap by way of via.
+func (n nonces) forDest(ap netip.AddrPort, via string) [16]byte {
+	if via != ViaUnicast {
+		return n.byVia[via]
+	}
+	if nonce, ok := n.byDest[ap]; ok {
+		return nonce
+	}
+	nonce := NewNonce()
+	n.byDest[ap], n.byNonce[nonce] = nonce, aim{via: via, dest: ap}
+	return nonce
 }
 
 // resolveHints turns hints into addresses. A hint that cannot be resolved is
@@ -342,7 +379,7 @@ func (s *probeSock) destinations(port int, multicast bool, hints []netip.AddrPor
 			return
 		}
 		seen[ap] = true
-		dests = append(dests, probeDest{addr: ap, via: via, nonce: n.byVia[via]})
+		dests = append(dests, probeDest{addr: ap, via: via, nonce: n.forDest(ap, via)})
 	}
 	for _, h := range hints {
 		if h.Addr().IsLoopback() == s.local.IsLoopback() {
@@ -469,11 +506,23 @@ func (run *probeRun) add(buf []byte, from *net.UDPAddr, s *probeSock) {
 		}
 		return
 	}
-	via, ok := run.nonces.byNonce[an.Nonce]
+	aim, ok := run.nonces.byNonce[an.Nonce]
 	if !ok {
 		return
 	}
-	key := resultKey{id: an.Device.ID, source: unmap(from.AddrPort())}
+	// For a probe sent to one address, the device is at that address,
+	// whoever handed the announce back. A proxy that carries the datagram
+	// on, as one does with a probe routed into a TUN adapter of its own,
+	// brings the reply back with an address of its own on it. Taken for
+	// the device's, that address is the proxy's, and what answers on its
+	// port is whatever this machine runs there (measured: 198.18.0.1,
+	// the address of a Mihomo TUN, recorded as a device's place on the
+	// LAN).
+	source := unmap(from.AddrPort())
+	if aim.via == ViaUnicast {
+		source = aim.dest
+	}
+	key := resultKey{id: an.Device.ID, source: source}
 
 	run.mu.Lock()
 	defer run.mu.Unlock()
@@ -481,7 +530,7 @@ func (run *probeRun) add(buf []byte, from *net.UDPAddr, s *probeSock) {
 		r.RTT = min(r.RTT, rtt)
 		return
 	}
-	run.results[key] = &Result{Device: an.Device, Source: key.source, Via: via, RTT: rtt}
+	run.results[key] = &Result{Device: an.Device, Source: key.source, Via: aim.via, RTT: rtt}
 }
 
 func (run *probeRun) sorted() []Result {

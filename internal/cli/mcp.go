@@ -32,7 +32,9 @@ func newMCPCmd(st *state) *cobra.Command {
 			srv, err := mcp.New(mcp.Options{
 				DataDir: st.opts.clientDir(), Version: st.opts.Version,
 				Connect: client.ConnectOptions{Paths: st.paths, Offline: st.offline},
-				Logf:    func(format string, args ...any) { fmt.Fprintf(st.opts.stderr(), format+"\n", args...) },
+				// One writer at a time: tools are served from goroutines
+				// of their own, and each connection reports as it goes.
+				Logf: st.stderrLine,
 			})
 			if err != nil {
 				return failCmd(st, err) // nothing has been served; stdout is still free

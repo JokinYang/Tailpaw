@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tailpaw/internal/client"
+	"tailpaw/internal/discover"
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/testutil"
 	"tailpaw/internal/tunnel/tunneltest"
@@ -56,6 +57,11 @@ type harness struct {
 	discoverPort int
 	// input is what commands read on their standard input; empty by default.
 	input string
+	// probe, when set, looks for devices on the LAN in place of the prober.
+	probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)
+	// terminal says whether commands may ask a question, as when a person
+	// runs them; they may not by default.
+	terminal bool
 }
 
 func newHarness(t *testing.T, device *testutil.Device) *harness {
@@ -72,9 +78,9 @@ func (h *harness) options(stdin io.Reader, stdout, stderr io.Writer) Options {
 		Version: "0.1.0-test", Stdout: stdout, Stderr: stderr, Stdin: stdin,
 		AgentDir:     func() string { return h.agentDir },
 		ClientDir:    func() string { return h.clientDir },
-		DiscoverPort: h.discoverPort,
-		// Nothing here can answer a question.
-		Terminal: func() bool { return false },
+		DiscoverPort: h.discoverPort, Probe: h.probe,
+		// Nothing here can answer a question, unless the test says so.
+		Terminal: func() bool { return h.terminal },
 	}
 }
 
@@ -130,7 +136,9 @@ func (h *harness) execute(ctx context.Context, flags, args []string) result {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	var out, errOut bytes.Buffer
+	// Both buffers take writes from more than one goroutine: a route that
+	// lost a race goes on reporting to stderr after the command is done.
+	var out, errOut syncBuffer
 	err := Execute(ctx, h.options(strings.NewReader(h.input), &out, &errOut), append(append([]string{}, flags...), args...))
 	r := result{out: out.String(), errOut: errOut.String(), exit: ExitCode(err)}
 	// A --json result is one JSON object on stdout, whose ok says what
@@ -293,9 +301,9 @@ func TestPairExecAndFollow(t *testing.T) {
 
 	// Before pairing, the device is seen but not known, and cannot be
 	// paired with while it is not accepting pairings.
-	var found []client.Discovered
+	var found []client.Heard
 	h.json("discover").into(t, &found)
-	if len(found) != 1 || found[0].Device.Name != "bench-01" || found[0].PairedAs != "" || found[0].Device.Pairing {
+	if len(found) != 1 || found[0].Device.Name != "bench-01" || found[0].PairedAs != "" || found[0].Device.Pairing || len(found[0].Answers) == 0 {
 		t.Fatalf("discover = %+v", found)
 	}
 	h.json("exec", "bench-01", "--", "echo hi").fails(t, client.ErrDeviceNotFound)
@@ -341,9 +349,11 @@ func TestPairExecAndFollow(t *testing.T) {
 	}
 
 	// One that does not finish within the wait is handed off: `tailpaw
-	// exec dev "sleep 5" --wait 1` returns running and a task id.
+	// exec dev --wait 1 -- "sleep 5"` returns running and a task id. The
+	// wait is a bare number of seconds, as the protocol and the MCP tools
+	// count them.
 	var res client.ExecResult
-	h.json(slow.exec("--wait", "1s")...).into(t, &res)
+	h.json(slow.exec("--wait", "1")...).into(t, &res)
 	if !res.Handoff || res.Outcome != client.OutcomeHandoff || res.TaskID == "" || res.Task.Status != "running" || res.ExitCode != nil {
 		t.Fatalf("a handed-off command = %+v", res)
 	}
@@ -406,6 +416,19 @@ func TestPairExecAndFollow(t *testing.T) {
 		t.Fatalf("start = %+v", started)
 	}
 	h.json("kill", "bench-01", "no-such-task").fails(t, client.ErrRemote)
+	// The command is given time to have written its first line. A kill that
+	// comes first has nothing to keep: how long a shell takes to start is
+	// about how long this tool takes to ask for the kill, and on Linux the
+	// kill won three times in five.
+	page.Data, page.EOF = "", false
+	deadline := time.Now().Add(15 * time.Second)
+	for !strings.Contains(page.Data, "start") && time.Now().Before(deadline) {
+		h.json("output", "bench-01", started.Task.ID).into(t, &page)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(page.Data, "start") {
+		t.Fatalf("the command wrote nothing in time: %+v", page)
+	}
 	var killed protocol.TaskInfo
 	h.json("kill", "bench-01", started.Task.ID).into(t, &killed)
 	if killed.Outcome != "killed" || killed.ID != started.Task.ID {

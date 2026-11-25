@@ -1,8 +1,12 @@
 package client
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"net"
+	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -93,6 +97,116 @@ type Discovered struct {
 	PairedAs string `json:"paired_as"`
 }
 
+// Heard is a device found on the LAN, once: with every place it answered
+// from. As JSON it is what `tailpaw discover --json` gives, where a device
+// with several network connections is one entry and not several: taken one
+// per answer, such a device looked like as many devices as it has
+// connections.
+type Heard struct {
+	// Device is the device, as the fastest of its answers told it.
+	Device discover.Device `json:"device"`
+	// PairedAs names the registry entry for this device, or "" when the
+	// local tool is not paired with it.
+	PairedAs string `json:"paired_as,omitempty"`
+	// Answers is where the device answered, fastest first: the first is
+	// the one to go by, and the rest where else it is.
+	Answers []Discovered `json:"answers"`
+}
+
+// DiscoverHeard looks for devices on the LAN, one entry for each, by name.
+// Discover gives one entry for each place a device answered from.
+func (c *Client) DiscoverHeard(ctx context.Context) ([]Heard, error) {
+	found, err := c.Discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].Device.Name < found[j].Device.Name })
+	heard := HeardPerDevice(found)
+	if heard == nil {
+		heard = []Heard{} // no device is an empty list, not nothing
+	}
+	return heard, nil
+}
+
+// MarshalJSON is the device once, and each place it answered from without
+// the device said over again.
+func (h Heard) MarshalJSON() ([]byte, error) {
+	type answer struct {
+		Source netip.AddrPort `json:"source"`
+		Via    string         `json:"via,omitempty"`
+		RTT    time.Duration  `json:"rtt_ns"`
+	}
+	out := struct {
+		Device   discover.Device `json:"device"`
+		PairedAs string          `json:"paired_as,omitempty"`
+		Answers  []answer        `json:"answers"`
+	}{Device: h.Device, PairedAs: h.PairedAs, Answers: make([]answer, 0, len(h.Answers))}
+	for _, a := range h.Answers {
+		out.Answers = append(out.Answers, answer{Source: a.Source, Via: a.Via, RTT: a.RTT})
+	}
+	return json.Marshal(out)
+}
+
+// HeardPerDevice groups what Discover found by device: each one's addresses
+// once each, its fastest answer to each, sorted by how fast they came
+// back, the devices in the order found gave them. A device answers from
+// every address of its that a probe reached, and a probe reaches an address
+// more than once, by broadcast and by being sent to it: one with several
+// network connections, which is the usual case, answers several times over,
+// and that is one device and not several.
+func HeardPerDevice(found []Discovered) []Heard {
+	var out []Heard
+	for _, f := range found {
+		i := 0
+		for i < len(out) && out[i].Answers[0].Device.ID != f.Device.ID {
+			i++
+		}
+		if i == len(out) {
+			out = append(out, Heard{})
+		}
+		h := &out[i]
+		if j := slices.IndexFunc(h.Answers, func(a Discovered) bool { return a.Source.Addr() == f.Source.Addr() }); j >= 0 {
+			if f.RTT < h.Answers[j].RTT {
+				h.Answers[j] = f
+			}
+		} else {
+			h.Answers = append(h.Answers, f)
+		}
+		if f.PairedAs != "" {
+			h.PairedAs = f.PairedAs
+		}
+	}
+	for i := range out {
+		slices.SortStableFunc(out[i].Answers, func(a, b Discovered) int { return cmp.Compare(a.RTT, b.RTT) })
+		out[i].Device = out[i].Answers[0].Device
+	}
+	return out
+}
+
+// PairLANAt is PairLAN with every address the device answered from: they are
+// tried fastest first until one is the device. A failure of the network, a
+// timeout, a connection cut short, moves on to the next address: the next
+// one may answer. So does another device answering: whoever presents a
+// host key of its own has shown that this address is not the device's,
+// and the device's own address may be among the rest. That is how it is
+// for a proxy's address taken for the device's, with this machine's own
+// agent answering on it. Anything else is the device's own answer, the
+// pairing code refused above all, and ends the trying.
+func (c *Client) PairLANAt(ctx context.Context, answers []Discovered, code, name string) (registry.Device, error) {
+	for i, found := range answers {
+		d, err := c.PairLAN(ctx, found, code, name)
+		if err == nil || i == len(answers)-1 {
+			return d, err
+		}
+		switch AsError(err).Code {
+		case ErrUnreachable, ErrTimeout, ErrHostKeyMismatch:
+		default:
+			return d, err
+		}
+	}
+	return registry.Device{}, fail(ErrPairingRequired, "the device did not answer")
+}
+
 // pendingProbe is a LAN discovery under way, or finished.
 type pendingProbe struct {
 	done    chan struct{}
@@ -174,42 +288,66 @@ func (c *Client) PairLAN(ctx context.Context, found Discovered, code, name strin
 		name = c.localName()
 	}
 	addr := net.JoinHostPort(found.Source.Addr().String(), strconv.Itoa(found.Device.SSH))
+	rt := route{path: registry.PathLANDirect, addr: addr, lanIP: found.Source.Addr().String()}
+	var dialer net.Dialer
+	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return registry.Device{}, routeFailure(ctx, rt, err)
+	}
+	// From here on the caller's patience ends the connection. And until
+	// the device has proved its host key, so does a budget: an address
+	// that takes the connection and says nothing must not hold up the
+	// device's next address. After that, what is waited for is the
+	// device's operator approving this key, which takes as long as it
+	// takes, as `tailpaw agent pair` says.
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
+	raw.SetDeadline(time.Now().Add(handshakeBudget)) //nolint:errcheck // one that cannot be set ends by itself
 	cc := &ssh.ClientConfig{
 		User: name,
 		Auth: []ssh.AuthMethod{ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
 			return []string{code}, nil
 		})},
-		HostKeyCallback: pinnedHostKey(found.Device.HK),
-		Timeout:         handshakeBudget,
+		HostKeyCallback: func(network string, remote net.Addr, key ssh.PublicKey) error {
+			err := pinnedHostKey(found.Device.HK)(network, remote, key)
+			if err == nil {
+				raw.SetDeadline(time.Time{}) //nolint:errcheck // the device's to answer in its own time
+			}
+			return err
+		},
 	}
-	conn, err := ssh.Dial("tcp", addr, cc)
+	clientConn, chans, reqs, err := ssh.NewClientConn(raw, addr, cc)
 	if err != nil {
-		if strings.Contains(err.Error(), "unable to authenticate") || strings.Contains(err.Error(), "handshake failed") {
+		raw.Close()
+		// Only the device saying that the code was no good is a refusal.
+		// x/crypto/ssh says "handshake failed" of a timeout or a cut
+		// connection too, and those are the network's: the code was not
+		// judged, and another of the device's addresses may well answer.
+		if strings.Contains(err.Error(), "unable to authenticate") {
 			e := failWith(err, ErrAuthFailed, "%s refused the pairing code", found.Device.Name)
 			e.Hint = "the code works once, only while the pairing window is open, and only if the device's operator approves the key"
 			return registry.Device{}, e
 		}
-		return registry.Device{}, classifyHandshake(err, registry.Device{Name: found.Device.Name}, route{path: registry.PathLANDirect, addr: addr})
+		return registry.Device{}, classifyHandshake(err, registry.Device{Name: found.Device.Name}, rt)
 	}
+	conn := ssh.NewClient(clientConn, chans, reqs)
+	defer conn.Close() //nolint:errcheck // the connection is closing anyway
 	sess, err := conn.NewSession()
 	if err != nil {
-		conn.Close()
 		return registry.Device{}, failWith(err, ErrRemote, "opening a session on %s: %v", addr, err)
 	}
 	if err := sess.RequestSubsystem(sshserver.TailpawSubsystem); err != nil {
-		conn.Close()
 		return registry.Device{}, failWith(err, ErrUnsupported, "%s does not offer the tailpaw subsystem: %v", found.Device.Name, err)
 	}
 	channel, err := protocol.SessionConn(sess)
 	if err != nil {
-		conn.Close()
 		return registry.Device{}, failWith(err, ErrRemote, "the tailpaw subsystem: %v", err)
 	}
 	rpc := protocol.NewConn(channel, protocol.WithLogf(c.logf))
 	var enrolled protocol.DeviceEnrollResult
+	raw.SetDeadline(time.Now().Add(handshakeBudget)) //nolint:errcheck // the device is asked one thing
 	err = rpc.Call(ctx, protocol.MethodDeviceEnroll, protocol.DeviceEnrollRequest{Name: name, PublicKey: c.PublicKey()}, &enrolled)
-	rpc.Close()  //nolint:errcheck // the connection is closing anyway
-	conn.Close() //nolint:errcheck
+	rpc.Close() //nolint:errcheck // the connection is closing anyway
 	if err != nil {
 		return registry.Device{}, AsError(err)
 	}

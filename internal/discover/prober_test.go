@@ -240,22 +240,35 @@ func TestProberMergesReplies(t *testing.T) {
 func TestProbeRunAdd(t *testing.T) {
 	run := &probeRun{nonces: newNonces(), results: map[resultKey]*Result{}, logf: testLogf(t, "run")}
 	s := &probeSock{}
-	from := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: DefaultPort}
+	here := netip.MustParseAddrPort("127.0.0.1:47474")
 
-	// announce delivers a reply that was sent ago ago to a probe that
-	// reached the device by way of via.
-	announce := func(via, id string, ago time.Duration, from *net.UDPAddr) {
+	// announce delivers a reply, sent ago, to a probe that was sent by way
+	// of via to where, and says who handed it back when that was not the
+	// device: a proxy that carried the probe on.
+	announce := func(via string, where netip.AddrPort, id string, ago time.Duration, handedBack *net.UDPAddr) {
 		t.Helper()
 		s.sent = time.Now().Add(-ago)
-		run.add(mustAnnounce(t, Announce{Nonce: run.nonces.byVia[via], Device: testDevice(id)}), from, s)
+		from := udpAddr(where)
+		if handedBack != nil {
+			from = handedBack
+		}
+		run.add(mustAnnounce(t, Announce{Nonce: run.nonces.forDest(where, via), Device: testDevice(id)}), from, s)
 	}
-	announce(ViaUnicast, "aa", 5*time.Millisecond, from)
-	announce(ViaBroadcast, "aa", 2*time.Millisecond, from) // the same device from the same address
-	announce(ViaMulticast, "cc", 3*time.Millisecond, from)
-	announce(ViaBroadcast, "bb", 4*time.Millisecond, from)
-	announce(ViaUnicast, "aa", time.Millisecond, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: DefaultPort + 1})
+	announce(ViaUnicast, here, "aa", 5*time.Millisecond, nil)
+	announce(ViaBroadcast, here, "aa", 2*time.Millisecond, nil) // the same device from the same address
+	announce(ViaMulticast, here, "cc", 3*time.Millisecond, nil)
+	announce(ViaBroadcast, here, "bb", 4*time.Millisecond, nil)
+	announce(ViaUnicast, netip.MustParseAddrPort("127.0.0.1:47475"), "aa", time.Millisecond, nil)
+	// A probe sent to a device's address comes back with another address
+	// on it, the proxy's: the device is where the probe was sent, and the
+	// proxy's address is not recorded as anyone's.
+	proxy := &net.UDPAddr{IP: net.IPv4(198, 18, 0, 1), Port: DefaultPort}
+	announce(ViaUnicast, netip.MustParseAddrPort("192.168.1.20:47474"), "relayed", 6*time.Millisecond, proxy)
+	// A broadcast answered by the proxy's address is just that: nothing
+	// says where the device was.
+	announce(ViaBroadcast, here, "proxied", 7*time.Millisecond, proxy)
 	s.sent = time.Now().Add(-time.Millisecond)
-	run.add(mustAnnounce(t, Announce{Device: testDevice("zz")}), from, s) // a reply to nobody's probe
+	run.add(mustAnnounce(t, Announce{Device: testDevice("zz")}), udpAddr(here), s) // a reply to nobody's probe
 
 	got := run.sorted()
 	want := []struct {
@@ -266,10 +279,12 @@ func TestProbeRunAdd(t *testing.T) {
 	}{
 		// One result per device and address, with the way it first
 		// answered and its fastest round trip.
-		{"nodekey:aa", netip.MustParseAddrPort("127.0.0.1:47474"), ViaUnicast, 2 * time.Millisecond},
+		{"nodekey:aa", here, ViaUnicast, 2 * time.Millisecond},
 		{"nodekey:aa", netip.MustParseAddrPort("127.0.0.1:47475"), ViaUnicast, time.Millisecond},
-		{"nodekey:bb", netip.MustParseAddrPort("127.0.0.1:47474"), ViaBroadcast, 4 * time.Millisecond},
-		{"nodekey:cc", netip.MustParseAddrPort("127.0.0.1:47474"), ViaMulticast, 3 * time.Millisecond},
+		{"nodekey:bb", here, ViaBroadcast, 4 * time.Millisecond},
+		{"nodekey:cc", here, ViaMulticast, 3 * time.Millisecond},
+		{"nodekey:proxied", netip.MustParseAddrPort("198.18.0.1:47474"), ViaBroadcast, 7 * time.Millisecond},
+		{"nodekey:relayed", netip.MustParseAddrPort("192.168.1.20:47474"), ViaUnicast, 6 * time.Millisecond},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d results, want %d: %+v", len(got), len(want), got)
@@ -372,16 +387,31 @@ func TestDestinations(t *testing.T) {
 		var got []string
 		for _, d := range tc.sock.destinations(port, tc.multicast, hints, n) {
 			got = append(got, fmt.Sprintf("%s %s", d.addr, d.via))
-			if d.nonce != n.byVia[d.via] {
-				t.Errorf("%s: probe to %s carries another nonce than its kind", tc.name, d.addr)
+			if d.nonce != n.forDest(d.addr, d.via) {
+				t.Errorf("%s: probe to %s carries another nonce than the place it is sent to", tc.name, d.addr)
 			}
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: destinations = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	if n := newNonces(); n.byVia[ViaUnicast] == n.byVia[ViaBroadcast] || n.byVia[ViaUnicast] == n.byVia[ViaMulticast] || n.byVia[ViaBroadcast] == n.byVia[ViaMulticast] {
-		t.Fatal("two ways of reaching a device share a nonce")
+	// No two places share a nonce, and no place shares one with a way of
+	// reaching every device at once; a place asked for twice has one.
+	n := newNonces()
+	first := n.forDest(netip.MustParseAddrPort("127.0.0.1:47474"), ViaUnicast)
+	seen := map[[16]byte]string{n.byVia[ViaBroadcast]: ViaBroadcast, n.byVia[ViaMulticast]: ViaMulticast, first: "127.0.0.1:47474"}
+	for _, place := range []string{"127.0.0.1:47475", "127.0.0.2:47474", "10.0.0.9:47474"} {
+		nonce := n.forDest(netip.MustParseAddrPort(place), ViaUnicast)
+		if way, taken := seen[nonce]; taken {
+			t.Fatalf("%s shares a nonce with %s", place, way)
+		}
+		seen[nonce] = place
+	}
+	if again := n.forDest(netip.MustParseAddrPort("127.0.0.1:47474"), ViaUnicast); again != first {
+		t.Fatal("a place asked for twice was given two nonces")
+	}
+	if n.byNonce[first] != (aim{via: ViaUnicast, dest: netip.MustParseAddrPort("127.0.0.1:47474")}) {
+		t.Errorf("what the first nonce was sent to = %+v", n.byNonce[first])
 	}
 }
 
@@ -546,5 +576,67 @@ func TestProberMulticastLoopback(t *testing.T) {
 			t.Fatalf("a multicast probe went out unasked; seen %v", seen)
 		}
 		t.Logf("multicast=%v: probes by unicast=%d, by multicast=%d", multicast, unicast, group)
+	}
+}
+
+// TestProbeAnswerHandedBackFromElsewhere is a probe sent to a device's
+// address whose answer comes back with another address on it: what a
+// proxy that carried the datagram on does, as Mihomo's TUN does with a
+// probe routed into it. The device is recorded where the probe was sent.
+// The proxy's address used to be taken for the device's, and whatever
+// listened on that address's port was then taken for the device.
+func TestProbeAnswerHandedBackFromElsewhere(t *testing.T) {
+	dev := testDevice("aa")
+	// The device's address: a listener that answers from a socket of its
+	// own, on another port.
+	device, err := net.ListenUDP("udp4", loopbackAddr(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere, err := net.ListenUDP("udp4", loopbackAddr(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, readBuf)
+		for {
+			n, from, err := device.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			p, err := ParseProbe(buf[:n])
+			if err != nil {
+				continue
+			}
+			b, err := MarshalAnnounce(Announce{Nonce: p.Nonce, Device: dev})
+			if err != nil {
+				continue
+			}
+			elsewhere.WriteToUDP(b, from) //nolint:errcheck // a prober that went away ends nothing here
+		}
+	}()
+	t.Cleanup(func() {
+		device.Close()    //nolint:errcheck // closing
+		elsewhere.Close() //nolint:errcheck // closing
+		<-done
+	})
+	port := device.LocalAddr().(*net.UDPAddr).Port
+	if proxyPort := elsewhere.LocalAddr().(*net.UDPAddr).Port; proxyPort == port {
+		t.Fatalf("both sockets got port %d", port)
+	}
+
+	p := &Prober{Port: port, Timeout: time.Second, Interfaces: noInterfaces, Logf: testLogf(t, "prober")}
+	results, err := p.Probe(context.Background(), [32]byte{})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1: %+v", len(results), results)
+	}
+	r := results[0]
+	if want := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)); r.Source != want {
+		t.Errorf("Source = %v, want %v: where the probe was sent, not where the answer came from", r.Source, want)
 	}
 }

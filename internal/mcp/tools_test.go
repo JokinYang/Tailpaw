@@ -103,10 +103,60 @@ func TestTasks(t *testing.T) {
 	ask(t, cs, "task_write", map[string]any{"task_id": plain.Task.ID, "data": "x"}).failure(t, client.ErrRemote)
 	ask(t, cs, "task_kill", map[string]any{"task_id": plain.Task.ID}).into(t, &final)
 
-	// Both are listed, the newest first.
+	// The end of its input is what releases a reader, and close is how an
+	// agent gives it: the reader finishes by itself, with success, instead
+	// of waiting to be killed.
+	var reader protocol.TaskStartResult
+	ask(t, cs, "task_start", map[string]any{"command": readerCommand(), "shell": readerShell(), "stdin": true}).into(t, &reader)
+	wrote = writtenData{}
+	ask(t, cs, "task_write", map[string]any{"task_id": reader.Task.ID, "data": "line-two\n", "close": true}).into(t, &wrote)
+	if wrote.Written != len("line-two\n") || !wrote.Closed {
+		t.Errorf("task_write with close = %+v", wrote)
+	}
+	ask(t, cs, "task_status", map[string]any{"task_id": reader.Task.ID, "wait_s": 10}).into(t, &state)
+	if state.Status != protocol.StatusFinished || state.Outcome != protocol.OutcomeSuccess {
+		t.Fatalf("the reader after the close = %+v", state)
+	}
+	ask(t, cs, "task_output", map[string]any{"task_id": reader.Task.ID}).into(t, &out)
+	if !strings.Contains(out.Data, "line-two") || !out.EOF {
+		t.Errorf("what the reader wrote before the end of its input = %+v", out)
+	}
+	// Closing again is nothing wrong: the input is at its end, which is
+	// all that close asks for. Writing still is refused.
+	wrote = writtenData{}
+	ask(t, cs, "task_write", map[string]any{"task_id": reader.Task.ID, "close": true}).into(t, &wrote)
+	if !wrote.Closed || wrote.Written != 0 {
+		t.Errorf("closing again = %+v", wrote)
+	}
+	ask(t, cs, "task_write", map[string]any{"task_id": reader.Task.ID, "data": "late\n"}).failure(t, client.ErrRemote)
+
+	// A reader that ends on its first line, without waiting for the end
+	// of its input, is fed and closed in one call. The line is written,
+	// the task ends on it, and the close that follows it finds nothing
+	// wrong. It was an error, which read as the write having failed.
+	var first protocol.TaskStartResult
+	ask(t, cs, "task_start", map[string]any{
+		"command": command(`$line = [Console]::In.ReadLine(); [Console]::Out.WriteLine($line)`, "head -1"),
+		"shell":   readerShell(), "stdin": true,
+	}).into(t, &first)
+	wrote = writtenData{}
+	ask(t, cs, "task_write", map[string]any{"task_id": first.Task.ID, "data": "only-line\n", "close": true}).into(t, &wrote)
+	if wrote.Written != len("only-line\n") || !wrote.Closed {
+		t.Errorf("task_write with close on a first-line reader = %+v", wrote)
+	}
+	ask(t, cs, "task_status", map[string]any{"task_id": first.Task.ID, "wait_s": 10}).into(t, &state)
+	if state.Status != protocol.StatusFinished || state.Outcome != protocol.OutcomeSuccess {
+		t.Fatalf("the first-line reader = %+v", state)
+	}
+	ask(t, cs, "task_output", map[string]any{"task_id": first.Task.ID}).into(t, &out)
+	if !strings.Contains(out.Data, "only-line") || !out.EOF {
+		t.Errorf("what the first-line reader wrote = %+v", out)
+	}
+
+	// All four are listed, the newest first.
 	var tasks []protocol.TaskInfo
 	ask(t, cs, "task_list", nil).into(t, &tasks)
-	if len(tasks) != 2 || tasks[0].ID != plain.Task.ID || tasks[1].ID != id {
+	if len(tasks) != 4 || tasks[0].ID != first.Task.ID || tasks[1].ID != reader.Task.ID || tasks[2].ID != plain.Task.ID || tasks[3].ID != id {
 		t.Errorf("task_list = %+v", tasks)
 	}
 }

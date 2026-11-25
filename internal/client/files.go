@@ -67,12 +67,14 @@ func hasDrive(p string) bool {
 // sftpPath is an absolute path as the device's SFTP server takes it.
 //
 // On Windows that is a path with a slash in front of the drive,
-// "/C:/Users/x". The server there works out what a path means the Unix
-// way: "C:/Users/x" does not start with a slash, so it is taken as
-// relative and joined onto the working directory, and what reaches the
-// file system is "C:\Users\x\C:\Users\x", which is not a path at all.
-// With the slash in front the server recognizes the drive, as the sftp
-// of OpenSSH on Windows spells it too.
+// "/C:/Users/x". The server works out what a path means the Unix way,
+// and that is the spelling it has always taken for an absolute one. It
+// gives a "C:/Users/x" the slash itself too since internal/sftpwire, but
+// a device may be older than that, and with the slash in front the
+// server finds the file either way; it is also how the sftp of OpenSSH
+// on Windows spells it. Without either, the path is taken as relative
+// and joined onto the working directory, and what reaches the file
+// system is "C:\Users\x\C:\Users\x".
 //
 // A path on a network share, "\\server\share\x", has no such spelling
 // that the server gets right, so it is refused here with the reason,

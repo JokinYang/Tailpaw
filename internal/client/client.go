@@ -161,16 +161,21 @@ type Config struct {
 	// Probe replaces the LAN discovery, for tests that must stay off the
 	// network. Nil uses discover.Prober.
 	Probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)
-	// Logf receives diagnostics. Nil discards them.
+	// Logf receives diagnostics: the routes tried to reach a device and
+	// what each came to, and what the LAN discovery did. Nil discards them.
 	Logf func(format string, args ...any)
+	// Debugf receives the tunnel's own diagnostics, which are many. Nil
+	// discards them.
+	Debugf func(format string, args ...any)
 }
 
 // Client reaches paired devices.
 type Client struct {
-	cfg  Config
-	reg  *registry.Registry
-	key  ssh.Signer
-	logf func(format string, args ...any)
+	cfg    Config
+	reg    *registry.Registry
+	key    ssh.Signer
+	logf   func(format string, args ...any)
+	debugf func(format string, args ...any)
 
 	nameOnce sync.Once
 	name     string
@@ -209,7 +214,11 @@ func Open(cfg Config) (*Client, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &Client{cfg: cfg, reg: reg, key: key, logf: logf}, nil
+	debugf := cfg.Debugf
+	if debugf == nil {
+		debugf = func(string, ...any) {}
+	}
+	return &Client{cfg: cfg, reg: reg, key: key, logf: logf, debugf: debugf}, nil
 }
 
 // PublicKey is the local tool's SSH public key, in authorized_keys form.
@@ -519,7 +528,11 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 			bctx, bcancel := context.WithTimeout(raceCtx, budget(rt.path))
 			defer bcancel()
 			s, err := c.connectOne(bctx, d, rt)
-			outcomes <- outcome{route: rt, s: s, err: err}
+			where := ""
+			if err != nil && rt.display() != "" { // a tunnel's address is a credential
+				where = " to " + rt.display()
+			}
+			outcomes <- outcome{route: rt, s: s, err: err, where: where}
 		}(rt)
 	}
 
@@ -529,6 +542,7 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 		o := <-outcomes
 		if o.s == nil {
 			attempts = append(attempts, Attempt{Path: string(o.path), Address: o.display(), Code: AsError(o.err).Code, Error: o.err.Error()})
+			c.logf("client: %s: %s%s did not get through: %v", d.Name, o.path, o.where, o.err)
 			if best == nil || moreTelling(o.err, best) {
 				best = o.err
 			}
@@ -575,6 +589,9 @@ type raceOutcome struct {
 	route
 	s   *Session
 	err error
+	// where names the route's address for a message, "" when there is none
+	// to give: a tunnel's is a credential.
+	where string
 }
 
 // delay is how long a route waits before it is started: none for SSH over
@@ -619,8 +636,13 @@ func (r route) display() string {
 }
 
 // answered reports whether err is a device answering rather than staying
-// silent: its refusal, or a protocol it does not speak.
+// silent: its refusal, or a protocol it does not speak. No error at all is
+// no answer either: it is what a race with no route to run comes to, as
+// for a device the registry has no address for yet.
 func answered(err error) bool {
+	if err == nil {
+		return false
+	}
 	switch AsError(err).Code {
 	case ErrHostKeyMismatch, ErrAuthFailed, ErrUnsupported, ErrRemote, ErrInvalid:
 		return true
@@ -666,7 +688,7 @@ func (c *Client) connectOne(ctx context.Context, d registry.Device, rt route) (*
 	if rt.path == registry.PathLANDirect {
 		var dialer net.Dialer
 		conn, err = dialer.DialContext(ctx, "tcp", rt.addr)
-	} else if tc, err = tunnel.NewClient(rt.addr, tunnel.ClientOptions{Logf: c.logf}); err == nil {
+	} else if tc, err = tunnel.NewClient(rt.addr, tunnel.ClientOptions{Logf: c.debugf}); err == nil {
 		conn, err = tc.Dial(ctx, tunnel.SSHPort)
 	}
 	if err != nil {
@@ -845,6 +867,14 @@ func (c *Client) whyRefused(ctx context.Context, refusal <-chan string) error {
 }
 
 // classifyHandshake turns an SSH handshake failure into the client's codes.
+//
+// Only the device saying that it could not authenticate this tool is a
+// refusal. x/crypto/ssh says "handshake failed" of every failure there, a
+// timeout or a cut connection included, and those are the network's doing.
+// Taken for a refusal, a slow tunnel's timeout had the race give up on the
+// routes still running, a direct one that was about to answer among them,
+// and had the error send someone off to pair a device that had refused
+// nothing.
 func classifyHandshake(err error, d registry.Device, rt route) error {
 	msg := err.Error()
 	switch {
@@ -852,7 +882,7 @@ func classifyHandshake(err error, d registry.Device, rt route) error {
 		e := fail(ErrHostKeyMismatch, "%s presented a different host key than the one paired with", d.Name)
 		e.Hint = "someone may be answering in the device's place. Pair again only once you have made sure, on the device itself, that its host key is the one this tool paired with"
 		return e
-	case strings.Contains(msg, "unable to authenticate"), strings.Contains(msg, "handshake failed"):
+	case strings.Contains(msg, "unable to authenticate"):
 		e := failWith(err, ErrAuthFailed, "%s refused this tool's key: it is not enrolled on the device, or no longer is", d.Name)
 		e.Hint = "on the device, run `tailpaw agent pair`, then `tailpaw add --lan` here"
 		return e
@@ -863,7 +893,7 @@ func classifyHandshake(err error, d registry.Device, rt route) error {
 		e.Retryable = true
 		return e
 	}
-	e := failWith(err, ErrUnreachable, "the SSH handshake with %s over %s: %v", d.Name, rt.path, err)
+	e := failWith(err, ErrUnreachable, "the SSH handshake with %s over %s was cut short: %v", d.Name, rt.path, err)
 	e.Retryable = true
 	return e
 }

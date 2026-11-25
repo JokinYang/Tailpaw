@@ -244,9 +244,11 @@ func statOf(info fs.FileInfo) fileStat {
 }
 
 // sftpPath is a path as the device's file service takes it. On a Windows
-// device, a drive path is absolute there only with a slash in front of it,
-// "/C:/Users/x": given as "C:\Users\x", the device takes it for a relative
-// one and looks for it under the session's home directory.
+// device, a drive path is absolute with a slash in front of it,
+// "/C:/Users/x", and that is the spelling every device takes. Given
+// without the slash, "C:\Users\x", the device gives it one itself since
+// internal/sftpwire; an older device takes it for a relative one and
+// looks for it under the session's home directory.
 func sftpPath(p string) string {
 	if len(p) >= 3 && isASCIILetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
 		return "/" + strings.ReplaceAll(p, "\\", "/")

@@ -132,7 +132,8 @@ type outputData struct {
 
 // writtenData is what writing to a task returns.
 type writtenData struct {
-	Written int `json:"written" jsonschema:"how many bytes the task took"`
+	Written int  `json:"written" jsonschema:"how many bytes the task took"`
+	Closed  bool `json:"closed,omitempty" jsonschema:"the task's stdin is closed: it has the end of its input"`
 }
 
 func addExecTools(srv *mcp.Server, s *server) {
@@ -179,7 +180,8 @@ func addExecTools(srv *mcp.Server, s *server) {
 	add(srv, s, tool{
 		name: "task_start",
 		description: "Start a command on a device and return at once with its task id, without waiting for output. Read the output with task_output and end the task with task_kill. For a command that should finish, exec does all of that in one call.\n" +
-			"With stdin true, task_write can feed the command: that drives most interactive programs, which read a pipe as readily as a terminal. With tty true the command runs on a pseudo-terminal, which pty_open is the fuller form of.",
+			"With stdin true, task_write can feed the command: that drives most interactive programs, which read a pipe as readily as a terminal. With tty true the command runs on a pseudo-terminal, which pty_open is the fuller form of.\n" +
+			"One thing to know on a Windows device: a command with stdin true that is too long for one command line (some 2,600 characters) reaches the shell by another way, and the shell then reads the input to its end before it exits, whatever the command did. A command like that which is meant to end on its own needs task_write with close after it, or task_kill.",
 		destructive: true,
 	}, func(ctx context.Context, s *server, in taskStartIn) (protocol.TaskStartResult, error) {
 		req, err := in.runArgs.checked()
@@ -236,8 +238,9 @@ func addExecTools(srv *mcp.Server, s *server) {
 	})
 
 	add(srv, s, tool{
-		name:        "task_write",
-		description: "Write to a task's stdin, as text or as base64. The task must have been started with stdin true (task_start). A line ends with a newline.",
+		name: "task_write",
+		description: "Write to a task's stdin, as text or as base64, and close the stdin when asked. The task must have been started with stdin true (task_start). A line ends with a newline. " +
+			"close gives the task the end of its input, which is what releases a program that reads its input to the last, such as sort or wc: without it such a task waits for good.",
 		destructive: true,
 	}, func(ctx context.Context, s *server, in taskWriteIn) (writtenData, error) {
 		data, err := content(in.Data, in.DataBase64)
@@ -246,8 +249,20 @@ func addExecTools(srv *mcp.Server, s *server) {
 		}
 		var out writtenData
 		err = s.onDevice(ctx, in.Device, func(sess *client.Session) (err error) {
-			out.Written, err = sess.TaskWrite(ctx, in.TaskID, data)
-			return err
+			// With nothing to close, a write is still made, empty or not:
+			// the device says whether the task takes input at all.
+			if len(data) > 0 || !in.Close {
+				if out.Written, err = sess.TaskWrite(ctx, in.TaskID, data); err != nil {
+					return err
+				}
+			}
+			if in.Close {
+				if err = sess.TaskCloseInput(ctx, in.TaskID); err != nil {
+					return err
+				}
+				out.Closed = true
+			}
+			return nil
 		})
 		return out, err
 	})
@@ -316,6 +331,8 @@ type taskWriteIn struct {
 	taskIn
 	Data       string `json:"data,omitempty" jsonschema:"what to write, as text"`
 	DataBase64 string `json:"data_base64,omitempty" jsonschema:"what to write, as base64, when it is not text"`
+	// Close gives the task the end of its input, after what is written.
+	Close bool `json:"close,omitempty" jsonschema:"close the task's stdin once this is written (or at once, with nothing to write): the end of its input, which releases a program that reads its input to the last, such as sort or wc"`
 }
 
 // piece shapes one read of a stream.

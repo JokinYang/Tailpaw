@@ -75,7 +75,10 @@ func TestPtyInteractivePrograms(t *testing.T) {
 
 	if hasOnDevice(t, s, "python3") {
 		t.Run("python -i", func(t *testing.T) {
-			opened, err := s.PtyOpen(ctx, client.PTYOptions{Command: "python3 -i -q", Cols: 100, Rows: 30})
+			// The interpreter keeps a history of what was typed at it, in the
+			// home directory. This one gets a home of its own: what a test
+			// types is nobody's history.
+			opened, err := s.PtyOpen(ctx, client.PTYOptions{Command: "python3 -i -q", Env: map[string]string{"HOME": t.TempDir()}, Cols: 100, Rows: 30})
 			if err != nil || opened.Task.ID == "" {
 				t.Fatalf("pty_open: %v %+v", err, opened)
 			}
@@ -113,8 +116,9 @@ func TestPtyInteractivePrograms(t *testing.T) {
 			file := filepath.Join(os.TempDir(), "tailpaw-vim-test.txt")
 			os.Remove(file) //nolint:errcheck // a leftover of an earlier run
 			// -u NONE: no vimrc, so nothing on the device changes what the
-			// keys below mean.
-			opened, err := s.PtyOpen(ctx, client.PTYOptions{Command: "vim -u NONE -N " + file, Cols: 100, Rows: 30})
+			// keys below mean. -i NONE: no viminfo, so the test's marks and
+			// typed text stay out of the person's own.
+			opened, err := s.PtyOpen(ctx, client.PTYOptions{Command: "vim -u NONE -N -i NONE " + file, Cols: 100, Rows: 30})
 			if err != nil || opened.Task.ID == "" {
 				t.Fatalf("pty_open: %v %+v", err, opened)
 			}

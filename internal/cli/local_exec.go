@@ -53,11 +53,12 @@ func (cf *commandFlags) register(f *pflag.FlagSet, withWait bool) {
 	f.StringVar(&cf.shell, "shell", "", "run the command with this shell (see `tailpaw info`)")
 	f.StringVar(&cf.cwd, "cwd", "", "working directory on the device")
 	f.StringArrayVar(&cf.env, "env", nil, "KEY=VALUE to set on the device (repeatable)")
-	f.StringVar(&cf.encoding, "encoding", protocol.EncodingSystem, "output encoding: system (the device's own) or utf8")
-	f.DurationVar(&cf.timeout, "timeout", 0, "end the command after this long (default: the device's)")
+	f.StringVar(&cf.encoding, "encoding", protocol.EncodingSystem,
+		"encoding on Windows: system (the device's own code page, for what the command writes and reads) or utf8 (UTF-8 for both; system tools then say things in English)")
+	durationFlag(f, &cf.timeout, "timeout", 0, "end the command after this long (a number is seconds; default: the device's)")
 	f.BoolVar(&cf.stdin, "stdin", false, "keep the command's standard input open for `tailpaw write`")
 	if withWait {
-		f.DurationVar(&cf.wait, "wait", 10*time.Second, "how long to wait for the command before handing it off")
+		durationFlag(f, &cf.wait, "wait", 10*time.Second, "how long to wait for the command before handing it off (a number is seconds; 0 hands it off at once)")
 	}
 }
 
@@ -102,7 +103,8 @@ func newExecCmd(st *state) *cobra.Command {
 			"A command still running when the wait is over is handed off: it keeps running on\n" +
 			"the device, unattended, and is not started again. What it wrote so far comes back\n" +
 			"now; follow it with `tailpaw output <device> <task> --follow`, and stop it with\n" +
-			"`tailpaw kill`. Call `tailpaw info` first to learn which shell the device runs\n" +
+			"`tailpaw kill`. With --wait 0 it is handed off at once, with what it wrote by\n" +
+			"then. Call `tailpaw info` first to learn which shell the device runs\n" +
 			"commands with.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -114,13 +116,19 @@ func newExecCmd(st *state) *cobra.Command {
 			if err != nil {
 				return failCmd(st, err)
 			}
-			req.WaitS = cf.wait.Seconds()
+			// `--wait 0` is no waiting at all: the command comes back at
+			// once, handed off, as wait_s: 0 does for the MCP tools. Only
+			// the flag left out means the default.
+			wait := cf.wait
+			if cmd.Flags().Changed("wait") && wait == 0 {
+				wait = -1
+			}
 			var res client.ExecResult
 			err = st.withNamedDevice(cmd, []string{device}, "", func(_ *client.Client, s *client.Session) error {
 				var err error
 				res, err = s.Exec(cmd.Context(), command, client.ExecOptions{
 					Shell: req.Shell, Dir: req.Dir, Env: req.Env, Encoding: req.Encoding,
-					Timeout: cf.timeout, Wait: cf.wait,
+					Timeout: cf.timeout, Wait: wait,
 				})
 				return err
 			})
@@ -288,7 +296,7 @@ func newOutputCmd(st *state) *cobra.Command {
 	f.Int64Var(&offset, "offset", 0, "byte offset to read from")
 	f.IntVar(&maxBytes, "max-bytes", 0, "read at most this many bytes, then stop (default: all there is)")
 	f.BoolVar(&follow, "follow", false, "keep reading until the task ends")
-	f.DurationVar(&wait, "wait", 5*time.Second, "with --follow: how long to wait for new output before asking again")
+	durationFlag(cmd.Flags(), &wait, "wait", 5*time.Second, "with --follow: how long to wait for new output before asking again (a number is seconds)")
 	return cmd
 }
 
@@ -352,9 +360,14 @@ func newWriteCmd(st *state) *cobra.Command {
 			if err != nil {
 				return failCmd(st, err)
 			}
-			data, err := io.ReadAll(st.opts.stdin())
-			if err != nil {
-				return failCmd(st, err)
+			// Only a write reads this tool's input. With --close there is
+			// nothing to send, and an input that never ends, as one handed
+			// down by a shell tool may not, must not hold the close up.
+			var data []byte
+			if !closeInput {
+				if data, err = io.ReadAll(st.opts.stdin()); err != nil {
+					return failCmd(st, err)
+				}
 			}
 			written := 0
 			err = st.withNamedDevice(cmd, []string{device}, "", func(_ *client.Client, s *client.Session) error {

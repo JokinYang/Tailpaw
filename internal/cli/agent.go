@@ -166,7 +166,9 @@ func newAgentRunCmd(st *state) *cobra.Command {
 			if opts.SSHPort <= portOff && opts.RelayPort <= portOff && !opts.WAN {
 				return failCmd(st, errors.New("nothing could reach this device: SSH, the LAN relay and the public relay are all off"))
 			}
-			toStderr := func(format string, args ...any) { fmt.Fprintf(st.opts.stderr(), format+"\n", args...) }
+			// toStderr is one writer at a time: the tunnel and the sessions
+			// of a device report from goroutines of their own.
+			toStderr := st.stderrLine
 			debug := func(string, ...any) {}
 			if fc.verbose {
 				debug = toStderr

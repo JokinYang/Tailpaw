@@ -35,7 +35,10 @@ type deviceView struct {
 	HasLANRelay    bool `json:"has_lan_relay"`
 }
 
-// discoveredView is a device as it announced itself on the LAN.
+// discoveredView is a device as it announced itself on the LAN: once, with
+// every address it answered from. A device answers from each of its
+// addresses, and listed once per address, one with several network
+// connections looked like as many devices as it has connections.
 type discoveredView struct {
 	Name    string `json:"name"`
 	ID      string `json:"id"`
@@ -54,9 +57,16 @@ type discoveredView struct {
 	AcceptingPairing bool   `json:"accepting_pairing"`
 	Enrolled         bool   `json:"enrolled"`
 	PairedAs         string `json:"paired_as,omitempty" jsonschema:"the name this tool is enrolled under, when it is"`
-	Source           string `json:"source" jsonschema:"where the announce came from, as \"address:port\""`
-	Via              string `json:"via,omitempty" jsonschema:"how it was reached: by broadcast, or through a remembered address or host name"`
-	RTTMS            int64  `json:"rtt_ms"`
+	// Addresses is where the device answered from, the fastest first: the
+	// first is where it is, and the rest where else.
+	Addresses []heardView `json:"addresses" jsonschema:"where the device answered from, the fastest first: one for each of its addresses on this network"`
+}
+
+// heardView is one address a device answered from.
+type heardView struct {
+	Source string `json:"source" jsonschema:"where the announce came from, as \"address:port\""`
+	Via    string `json:"via,omitempty" jsonschema:"how it was reached: by broadcast, or through a remembered address or host name"`
+	RTTMS  int64  `json:"rtt_ms"`
 }
 
 func addDeviceTools(srv *mcp.Server, s *server) {
@@ -80,22 +90,26 @@ func addDeviceTools(srv *mcp.Server, s *server) {
 
 	add(srv, s, tool{
 		name:        "discover_devices",
-		description: "Look for agents on this LAN and tell which of them this tool is paired with. It takes about a second and a half. Pairing is not a tool: a person runs `tailpaw agent pair` on the device and `tailpaw add --lan` here.",
+		description: "Look for agents on this LAN and tell which of them this tool is paired with. It takes about a second and a half. There is one entry for each device; one with several network connections answers from several addresses, which are its addresses. Pairing is not a tool: a person runs `tailpaw agent pair` on the device and `tailpaw add --lan` here.",
 		readOnly:    true,
 	}, func(ctx context.Context, s *server, _ struct{}) ([]discoveredView, error) {
-		found, err := s.client.Discover(ctx)
+		heard, err := s.client.DiscoverHeard(ctx)
 		if err != nil {
 			return nil, err
 		}
-		out := make([]discoveredView, 0, len(found))
-		for _, f := range found {
-			d := f.Device
-			out = append(out, discoveredView{
+		out := make([]discoveredView, 0, len(heard))
+		for _, h := range heard {
+			d := h.Device
+			v := discoveredView{
 				Name: d.Name, ID: d.ID, OS: d.OS, Arch: d.Arch, Version: d.Ver, HostKey: d.HK, SSHPort: d.SSH,
 				DERPPort: d.DERP, STUNPort: d.STUN, LANMode: d.LANMode,
-				AcceptingPairing: d.Pairing, Enrolled: d.Known, PairedAs: f.PairedAs,
-				Source: f.Source.String(), Via: f.Via, RTTMS: f.RTT.Milliseconds(),
-			})
+				AcceptingPairing: d.Pairing, Enrolled: d.Known, PairedAs: h.PairedAs,
+				Addresses: make([]heardView, 0, len(h.Answers)),
+			}
+			for _, a := range h.Answers {
+				v.Addresses = append(v.Addresses, heardView{Source: a.Source.String(), Via: a.Via, RTTMS: a.RTT.Milliseconds()})
+			}
+			out = append(out, v)
 		}
 		return out, nil
 	})

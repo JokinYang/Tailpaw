@@ -294,8 +294,13 @@ func (s *Session) TaskResize(ctx context.Context, id string, cols, rows int) err
 // Decode turns a command's raw output into text. Lines that are valid
 // UTF-8 stay as they are; the rest are GB18030, the encoding of Chinese
 // Windows consoles (docs/spikes.md), since a device leaves its code page
-// alone unless asked otherwise. The encoding reported is "utf-8",
-// "gb18030" or "mixed".
+// alone unless asked otherwise.
+//
+// The encoding reported is "utf-8" or "gb18030": the one the lines that
+// needed one took. A line of plain ASCII reads the same in both and decides
+// nothing, so what a Chinese Windows prints, GB18030 with ASCII lines in
+// between, is reported as gb18030. "mixed" is for lines that are the one
+// and lines that are the other, which no single encoding reads right.
 func Decode(b []byte) Decoded {
 	var out bytes.Buffer
 	encoding := ""
@@ -308,13 +313,15 @@ func Decode(b []byte) Decoded {
 			rest = nil
 		}
 		kind := "utf-8"
-		if !utf8.Valid(line) && !validWithDanglingTail(line) {
+		if !utf8.Valid(line) && !endsMidCharacter(line) {
 			kind = "gb18030"
 			decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(line)
 			if err != nil {
 				decoded = line // nothing better than the raw bytes
 			}
 			line = decoded
+		} else if isASCII(line) {
+			kind = ""
 		}
 		out.Write(line)
 		encoding = mergeEncoding(encoding, kind)
@@ -325,21 +332,53 @@ func Decode(b []byte) Decoded {
 	return Decoded{Text: out.String(), Encoding: encoding}
 }
 
-// validWithDanglingTail reports whether line is valid UTF-8 once an
-// incomplete final character is ignored: a chunk boundary can cut one.
-func validWithDanglingTail(line []byte) bool {
-	for trim := 1; trim <= 3 && trim <= len(line); trim++ {
-		if utf8.Valid(line[:len(line)-trim]) {
-			return true
+// isASCII reports whether line is plain ASCII, the same in every encoding
+// here.
+func isASCII(line []byte) bool {
+	for _, c := range line {
+		if c >= 0x80 {
+			return false
 		}
+	}
+	return true
+}
+
+// endsMidCharacter reports whether line is UTF-8 but for the beginning of
+// a character at its end, whose rest is not there. A stream ends that way
+// when its program was cut off as it wrote; a page of one no longer does,
+// since what is still being written is kept back until it is whole. The
+// beginning has to be one in UTF-8: GB18030 ends a character with a byte
+// that would begin one in UTF-8, and "done:中" is not UTF-8 with a piece
+// missing off its end.
+func endsMidCharacter(line []byte) bool {
+	for k := 1; k <= 3 && k < len(line); k++ {
+		c := line[len(line)-k]
+		if c < 0x80 {
+			return false // plain ASCII, which is whole
+		}
+		if c < 0xC2 {
+			continue // the continuation of a character begun before, or no beginning UTF-8 has
+		}
+		want := 2
+		if c >= 0xF0 {
+			want = 4
+		} else if c >= 0xE0 {
+			want = 3
+		}
+		return k < want && utf8.Valid(line[:len(line)-k])
 	}
 	return false
 }
 
+// mergeEncoding is the encoding of two pieces of output together: one of
+// them says nothing (""), the same two stay what they are, and two
+// different ones are "mixed".
 func mergeEncoding(a, b string) string {
 	switch {
-	case a == "", a == b:
+	case a == "":
 		return b
+	case b == "", a == b:
+		return a
 	default:
 		return "mixed"
 	}

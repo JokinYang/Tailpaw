@@ -414,7 +414,7 @@ func TestSmoke(t *testing.T) {
 			}
 			var found []discoveredView
 			ask(t, cs, "discover_devices", nil).into(t, &found)
-			if len(found) == 0 || found[0].Name != "bench-01" || !found[0].Enrolled || found[0].Source == "" {
+			if len(found) == 0 || found[0].Name != "bench-01" || !found[0].Enrolled || len(found[0].Addresses) == 0 || found[0].Addresses[0].Source == "" {
 				t.Fatalf("discover_devices = %+v", found)
 			}
 

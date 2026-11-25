@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,37 +98,48 @@ func newDiscoverCmd(st *state) *cobra.Command {
 			if err != nil {
 				return failCmd(st, err)
 			}
-			found, err := c.Discover(cmd.Context())
+			// One entry for each device, in --json as on the screen: a
+			// device answers from each of its addresses, and one with
+			// several connections is one device.
+			heard, err := c.DiscoverHeard(cmd.Context())
 			if err != nil {
 				return failCmd(st, err)
 			}
-			sort.Slice(found, func(i, j int) bool { return found[i].Device.Name < found[j].Device.Name })
-			return failCmd(st, st.emit(found, func(w io.Writer) {
-				if len(found) == 0 {
+			return failCmd(st, st.emit(heard, func(w io.Writer) {
+				if len(heard) == 0 {
 					fmt.Fprintln(w, "No device answered. Is the agent running on it (`tailpaw agent run`), and is UDP 47474 let through?")
 					return
 				}
-				for _, f := range found {
+				// One line per device. Where each answered says where it
+				// is, not how many devices there are.
+				for _, h := range heard {
+					f := h.Device
 					state := "not paired"
-					if f.PairedAs != "" {
+					if h.PairedAs != "" {
 						state = "paired"
 					}
-					if f.Device.Pairing && f.PairedAs == "" {
+					if f.Pairing && h.PairedAs == "" {
 						state += ", accepting pairings"
 					}
-					fmt.Fprintf(w, "%-16s %-8s %-16s ssh port %-5d %s\n",
-						f.Device.Name, f.Device.OS, f.Source.Addr(), f.Device.SSH, state)
+					// A device that serves SSH through its relay alone
+					// announces no port for reaching it directly.
+					reach := fmt.Sprintf("ssh port %d", f.SSH)
+					if f.SSH == 0 {
+						reach = "through its relay only"
+					}
+					fmt.Fprintf(w, "%-16s %-8s %-52s %-22s %s\n",
+						f.Name, f.OS, strings.Join(hostsOf(h.Answers), ", "), reach, state)
 				}
-				for _, f := range found {
-					if f.Device.Pairing && f.PairedAs == "" {
-						fmt.Fprintf(w, "\nPair with %s: `tailpaw add --lan --device %s`.\n", f.Device.Name, f.Device.Name)
+				for _, h := range heard {
+					if f := h.Device; f.Pairing && h.PairedAs == "" {
+						fmt.Fprintf(w, "\nPair with %s: `tailpaw add --lan --device %s`.\n", f.Name, f.Name)
 						break
 					}
 				}
 			}))
 		},
 	}
-	cmd.Flags().DurationVar(&timeout, "timeout", 0, "how long to listen for answers (default 1.5s)")
+	durationFlag(cmd.Flags(), &timeout, "timeout", 0, "how long to listen for answers (a number is seconds; default 1.5s)")
 	return cmd
 }
 
@@ -265,29 +276,32 @@ func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name s
 		fmt.Fprintf(st.opts.stdout(), "This computer's key: %s\n", c.Fingerprint())
 		fmt.Fprintf(st.opts.stdout(), "The device shows the same key when it is asked. Approve it there only if the two match.\n\n")
 	}
-	found, err := c.Discover(cmd.Context())
+	found, err := c.DiscoverHeard(cmd.Context())
 	if err != nil {
 		return registry.Device{}, err
 	}
-	var open, silent []client.Discovered
-	for _, f := range found {
-		if f.PairedAs != "" {
+	// A device answers from each of its addresses, so what was found is
+	// one device, with all of them: one with several network connections
+	// is one device.
+	var open, silent []client.Heard
+	for _, h := range found {
+		if h.PairedAs != "" {
 			continue // already paired with this one
 		}
-		if !f.Device.Pairing {
-			silent = append(silent, f)
+		if !h.Device.Pairing {
+			silent = append(silent, h)
 			continue
 		}
-		if pick == "" || f.Device.Name == pick || f.Device.ID == pick {
-			open = append(open, f)
+		if pick == "" || h.Device.Name == pick || h.Device.ID == pick {
+			open = append(open, h)
 		}
 	}
 	// What went wrong is said with a stable code, since it is `tailpaw
 	// add --lan` that an agent runs after being told to pair.
-	names := func(ds []client.Discovered) string {
-		out := make([]string, 0, len(ds))
-		for _, f := range ds {
-			out = append(out, f.Device.Name)
+	names := func(hs []client.Heard) string {
+		out := make([]string, 0, len(hs))
+		for _, h := range hs {
+			out = append(out, h.Device.Name)
 		}
 		return strings.Join(out, ", ")
 	}
@@ -312,16 +326,58 @@ func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name s
 		return registry.Device{}, usageErr("several devices are accepting pairings (%s); choose one with --device", names(open))
 	}
 	target := open[0]
-	if !st.json {
-		fmt.Fprintf(st.opts.stdout(), "Device %q at %s:\n", target.Device.Name, target.Source.Addr())
-	}
+	heard := hostsOf(target.Answers)
+	// For a person, the device is named before anything is asked of them:
+	// the code is typed for this device and no other, and the question
+	// came with nothing said about which. The line says where the device
+	// was heard, fastest first.
+	prompted := false
 	if code == "" {
+		if !st.json {
+			printAt(st.opts.stdout(), target.Device.Name, heard)
+		}
+		prompted = true
 		var err error
 		if code, err = st.prompt("Pairing code (shown by `tailpaw agent pair` on the device): "); err != nil {
 			return registry.Device{}, usageErr("give the pairing code with --code, or run in a terminal to be asked for it")
 		}
 	}
-	return c.PairLAN(cmd.Context(), target, code, name)
+	d, err := c.PairLANAt(cmd.Context(), target.Answers, code, name)
+	if err == nil && !st.json && !prompted {
+		// The code came with the command, so nothing was said yet. What
+		// is: where it was paired, the registry entry's first address now,
+		// and where else the device answered.
+		at := heard
+		if len(d.LANIPs) > 0 {
+			at = append([]string{d.LANIPs[0]}, without(heard, d.LANIPs[0])...)
+		}
+		printAt(st.opts.stdout(), d.Name, at)
+	}
+	return d, err
+}
+
+// printAt names a device and where it was on the LAN: at the first of
+// these places, and also at the rest.
+func printAt(w io.Writer, name string, at []string) {
+	also := ""
+	if len(at) > 1 {
+		also = fmt.Sprintf(" (also at %s)", strings.Join(at[1:], ", "))
+	}
+	fmt.Fprintf(w, "Device %q at %s%s:\n", name, at[0], also)
+}
+
+// hostsOf is the addresses of some answers, without their ports.
+func hostsOf(answers []client.Discovered) []string {
+	hosts := make([]string, len(answers))
+	for i, a := range answers {
+		hosts[i] = a.Source.Addr().String()
+	}
+	return hosts
+}
+
+// without is list with every occurrence of s left out.
+func without(list []string, s string) []string {
+	return slices.DeleteFunc(slices.Clone(list), func(v string) bool { return v == s })
 }
 
 func newRemoveCmd(st *state) *cobra.Command {

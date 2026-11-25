@@ -30,9 +30,16 @@ func TestErrorsAreStable(t *testing.T) {
 	h.json("exec", "bench-01").fails(t, client.ErrInvalid)
 	h.json("exec", "--env", "BROKEN", "bench-01", "--", "echo hi").fails(t, client.ErrInvalid)
 	h.json("exec", "--encoding", "latin1", "bench-01", "--", "echo hi").fails(t, client.ErrInvalid)
-	// A negative wait is not a mistake: it asks for the command to come
-	// back at once, running.
-	h.json("exec", "--wait", "-1s", "bench-01", "--", slow.text).into(t, &client.ExecResult{})
+	// `--wait 0` is no waiting: a command that will not finish comes back
+	// at once, handed off, as wait_s: 0 answers at once for the MCP
+	// tools. It used to be the default ten seconds. A negative wait, the
+	// old way to ask for that, is a mistake now.
+	h.json("exec", "--wait", "-1", "bench-01", "--", "echo hi").fails(t, client.ErrInvalid)
+	var handed client.ExecResult
+	h.json("exec", "--wait", "0", "bench-01", "--", slow.text).into(t, &handed)
+	if !handed.Handoff || handed.TaskID == "" || handed.Task.Status != "running" || strings.Contains(handed.Stdout.Text, "end") {
+		t.Errorf("exec --wait 0 = %+v, want the command handed off at once", handed)
+	}
 	h.json("forward", "bench-01", "eighty").fails(t, client.ErrInvalid)
 	h.json("output", "bench-01").fails(t, client.ErrInvalid)
 

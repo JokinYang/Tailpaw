@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 
 	"tailpaw/internal/agent"
 	"tailpaw/internal/client"
+	"tailpaw/internal/discover"
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/registry"
 )
@@ -73,6 +75,9 @@ type Options struct {
 	// Zero means the usual one; tests set it, to a device they started
 	// on a port of its own.
 	DiscoverPort int
+	// Probe looks for devices on the LAN in place of the prober. Tests
+	// use it to have a device answer as it would from several addresses.
+	Probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)
 }
 
 // Execute runs the command line and returns what to exit with; see ExitCode.
@@ -165,6 +170,38 @@ type state struct {
 	offline    bool
 	noDiscover bool
 	paths      []registry.Path
+	// verbose is how many times -v was given: once says how devices are
+	// looked for and reached, twice adds the tunnel's own diagnostics.
+	verbose int
+	// logMu has what the tool reports of itself on stderr written one
+	// writer at a time. The routes of a connection report from goroutines
+	// of their own, and a route that lost goes on reporting after the
+	// command is done.
+	logMu sync.Mutex
+}
+
+// logf and debugf are what the local tool reports of itself, to stderr: a
+// --json result stays the only thing on stdout.
+func (st *state) logf(format string, args ...any) {
+	if st.verbose >= 1 {
+		st.stderrLine(format, args...)
+	}
+}
+
+func (st *state) debugf(format string, args ...any) {
+	if st.verbose >= 2 {
+		st.stderrLine(format, args...)
+	}
+}
+
+// stderrLine writes one line to stderr, one writer at a time. Whoever gave
+// Options.Stderr may have given a writer that is not safe for more than one
+// goroutine at once, and the tunnel and the routes of a connection all
+// report from their own.
+func (st *state) stderrLine(format string, args ...any) {
+	st.logMu.Lock()
+	defer st.logMu.Unlock()
+	fmt.Fprintf(st.opts.stderr(), format+"\n", args...)
 }
 
 // interactive reports whether a person can be asked something: standard
@@ -196,6 +233,7 @@ func newRoot(st *state) *cobra.Command {
 	}
 	f := root.PersistentFlags()
 	f.BoolVar(&st.json, "json", false, "print results as JSON, for programs")
+	f.CountVarP(&st.verbose, "verbose", "v", "say how a device is looked for and reached: with -v, the LAN discovery and the routes tried; with -vv, the tunnel's own diagnostics too")
 	f.StringSliceVar(&st.pathFlags, "path", nil,
 		"reach devices only over these routes: lan-direct, tunnel-lan, tunnel-wan (repeatable or comma-separated)")
 	f.BoolVar(&st.offline, "offline", false, "do not use the public relay, for a LAN with no internet access")
@@ -345,6 +383,7 @@ func usageErr(format string, args ...any) error {
 func (st *state) openClient(discoverTimeout time.Duration) (*client.Client, error) {
 	return client.Open(client.Config{
 		DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout, DiscoverPort: st.opts.DiscoverPort,
+		Probe: st.opts.Probe, Logf: st.logf, Debugf: st.debugf,
 	})
 }
 
