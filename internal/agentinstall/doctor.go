@@ -60,7 +60,8 @@ func (s *session) notRunningFinding(evidence string) Finding {
 		if o.Mode == ModeService {
 			return errf("The agent is not running", evidence, "Start the service from an elevated PowerShell window: Start-Service "+Name)
 		}
-		return errf("The agent is not running", evidence, fmt.Sprintf("Sign out and in again, or start it now: \"%s\" agent run", o.Exe))
+		return errf("The agent is not running", evidence,
+			fmt.Sprintf("Sign out and in again, or start it now: \"%s\" %s", o.Exe, strings.Join(quotedArgs(runArgsFor(o, "windows")), " ")))
 	}
 	if o.Mode == ModeService {
 		return errf("The agent is not running", evidence, "Start it: sudo systemctl start "+unitName)

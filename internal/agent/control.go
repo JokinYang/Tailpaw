@@ -53,14 +53,14 @@ const ControlFile = "control.json"
 
 // ControlStatus is what agent.status returns.
 type ControlStatus struct {
-	Name    string                `json:"name"`
-	DataDir string                `json:"data_dir"`
+	Name    string `json:"name"`
+	DataDir string `json:"data_dir"`
 	SSHAddr string `json:"ssh_addr,omitempty"`
 	// DiscoverAddr is where discovery probes are answered; empty when
 	// discovery is off.
 	DiscoverAddr string `json:"discover_addr,omitempty"`
-	HostKey     string `json:"host_key"`
-	Version string                `json:"version"`
+	HostKey      string `json:"host_key"`
+	Version      string `json:"version"`
 	// PID is the agent's process, for whoever has to end it by hand.
 	PID     int                   `json:"pid"`
 	Device  protocol.DeviceInfo   `json:"device"`

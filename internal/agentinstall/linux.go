@@ -50,11 +50,16 @@ func (o Options) wantedBy() string {
 // linuxUnit is the systemd unit. The PATH is baked in because a unit does
 // not inherit the shell's, and the agent runs tools for its clients.
 // Restart=on-failure brings the agent back when it dies, and leaves a
-// clean stop stopped.
+// clean stop stopped. The data directory is named when one was asked for:
+// told nothing, the agent would start on its default one.
 func linuxUnit(o Options, pathEnv string) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\nDescription=Tailpaw Agent\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n")
-	b.WriteString("ExecStart=" + systemdExec(o.Exe) + " agent run\n")
+	b.WriteString("ExecStart=" + systemdExec(o.Exe) + " agent run")
+	if dir := o.explicitDataDir("linux"); dir != "" {
+		b.WriteString(" --data-dir " + systemdExec(dir))
+	}
+	b.WriteString("\n")
 	if o.Mode == ModeService && o.ServiceUser != "" {
 		b.WriteString("User=" + o.ServiceUser + "\n")
 	}

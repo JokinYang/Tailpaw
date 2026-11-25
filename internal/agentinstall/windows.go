@@ -26,9 +26,10 @@ const netsh = "netsh"
 // plain launch leaves one on the desktop: M0 measured that. --headless is
 // undocumented. It worked on M0's Windows 11 and still has to be confirmed
 // on Windows 10; the fallback there is a `tailpaw agent start --detach`
-// that re-launches the agent without a console.
-func windowsAutostart(exe string) string {
-	return `conhost.exe --headless "` + exe + `" agent run`
+// that re-launches the agent without a console. args is what starts the
+// agent, quoted where a command line needs it (see runArgs).
+func windowsAutostart(exe string, args []string) string {
+	return `conhost.exe --headless "` + exe + `" ` + strings.Join(args, " ")
 }
 
 // firewallAddArgs is the netsh command that lets the LAN in on one
@@ -75,7 +76,7 @@ func (s *session) installWindows() (Report, error) {
 		if err := s.installAutostart(); err != nil {
 			return s.rep, err
 		}
-		s.note("The agent starts the next time this account signs in. To start it now, run \"%s\" agent run.", s.inst.opts.Exe)
+		s.note("The agent starts the next time this account signs in. To start it now, run \"%s\" %s.", s.inst.opts.Exe, strings.Join(quotedArgs(s.inst.runArgs()), " "))
 	}
 	s.installFirewall()
 	return s.rep, nil
@@ -84,7 +85,7 @@ func (s *session) installWindows() (Report, error) {
 // installAutostart writes the Run value. It is the one thing user mode
 // cannot do without.
 func (s *session) installAutostart() error {
-	value := windowsAutostart(s.inst.opts.Exe)
+	value := s.inst.AutostartCommand()
 	command := fmt.Sprintf(`reg add "%s" /v %s /t REG_SZ /d "%s" /f`, runKeyPath, Name, strings.ReplaceAll(value, `"`, `\"`))
 	err := s.step("Write the autostart entry (HKCU Run)", command, func(*Action) error {
 		return s.inst.runKey.Set(Name, value)
@@ -99,14 +100,14 @@ func (s *session) installAutostart() error {
 // tailpaw, and starts it.
 func (s *session) installService() error {
 	in, o := s.inst, s.inst.opts
-	args := []string{"agent", "run"}
+	args := in.runArgs()
 	cfg := ServiceConfig{
 		DisplayName: ServiceDisplayName,
 		Description: "Tailpaw Agent: lets enrolled clients debug this device over SSH",
 		// The network is up once the other automatic services are.
 		DelayedAutoStart: true,
 	}
-	binPath := strings.ReplaceAll(fmt.Sprintf(`"%s" agent run`, o.Exe), `"`, `\"`)
+	binPath := strings.ReplaceAll(`"`+o.Exe+`" `+strings.Join(quotedArgs(args), " "), `"`, `\"`)
 	st, err := s.serviceStatus()
 	if err != nil {
 		return fmt.Errorf("agentinstall: asking whether the %s service exists: %w", Name, err)

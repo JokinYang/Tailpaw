@@ -622,7 +622,46 @@ func (i *Installer) AutostartCommand() string {
 	if i.goos != "windows" || i.opts.Mode != ModeUser {
 		return ""
 	}
-	return windowsAutostart(i.opts.Exe)
+	return windowsAutostart(i.opts.Exe, quotedArgs(i.runArgs()))
+}
+
+// runArgs is what starts the agent for this install; see runArgsFor.
+func (i *Installer) runArgs() []string { return runArgsFor(i.opts, i.goos) }
+
+// runArgsFor is what starts the agent after its program's name, in the
+// autostart entry, the service and the systemd unit: agent run, and the
+// data directory when one was asked for. Without the latter the agent would
+// start on its default data directory, whatever the install was told to
+// serve, and find neither its identity nor its clients there.
+func runArgsFor(o Options, goos string) []string {
+	args := []string{"agent", "run"}
+	if dir := o.explicitDataDir(goos); dir != "" {
+		args = append(args, "--data-dir", dir)
+	}
+	return args
+}
+
+// explicitDataDir is Options.DataDir when it names another directory than
+// the default, which is what the agent starts on when told nothing.
+func (o Options) explicitDataDir(goos string) string {
+	if o.DataDir == "" || samePath(goos, o.DataDir, DefaultDataDir()) {
+		return ""
+	}
+	return o.DataDir
+}
+
+// quotedArgs is args for a command line that the registry, or a person,
+// reads: an argument with a space in it is put in quotes, as the command
+// line of a process would have it.
+func quotedArgs(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		if strings.ContainsAny(a, " \t") {
+			a = `"` + a + `"`
+		}
+		out[i] = a
+	}
+	return out
 }
 
 // Doctor checks the agent's setup on this device and explains, in plain
