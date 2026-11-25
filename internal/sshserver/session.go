@@ -20,7 +20,7 @@ import (
 // Exit codes the server reports on its own account, as OpenSSH does.
 const (
 	exitSpawnError = 127 // the command could not be started
-	exitTooLong    = 126 // the command is longer than the server will run
+	exitTooLong    = 126 // the command is longer than the server will run, or the session found no room
 )
 
 // maxCommandBytes caps the command line of an ordinary SSH session. The
@@ -34,21 +34,42 @@ const maxCommandBytes = 8 << 10
 // for it forever.
 const drainGrace = 2 * time.Second
 
-// handleSession serves one session channel that runs a command.
+// handleSession serves one session channel that runs a command or a shell.
 //
 // A session that is not allowed is accepted and then ends with a message on
 // stderr and a failing exit status, which every client understands; a
 // request refused without a word leaves some client libraries waiting.
 func (s *Server) handleSession(sess gliderssh.Session) {
 	lvl, client := s.resolve(sess.Context())
+	pty, winch, hasPty := sess.Pty()
 	switch {
-	case sess.RawCommand() == "":
+	case sess.RawCommand() == "" && !hasPty:
+		// A shell with no terminal has nothing to run: it would read a
+		// pipe nobody writes to and exit at once.
 		s.refuse(sess, client, "interactive shells are not available yet; run a command instead")
+		return
 	case lvl != authFull:
 		s.refuse(sess, client, "this connection was authenticated with a pairing code and may only enroll a key, through the tailpaw subsystem")
-	default:
-		s.runCommand(sess, client)
+		return
 	}
+	if !s.slots.acquire() {
+		s.refuseOverCap(sess, client)
+		return
+	}
+	defer s.slots.release()
+	if hasPty {
+		s.runTerminal(sess, client, pty, winch)
+		return
+	}
+	s.runCommand(sess, client)
+}
+
+// refuseOverCap ends a session that found every slot taken. The code is the
+// one OpenSSH uses for a command it will not run, as for an over-long one.
+func (s *Server) refuseOverCap(sess gliderssh.Session, client string) {
+	reason := fmt.Sprintf("too many sessions are running; the limit is %d", s.opts.MaxSessions)
+	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "denied", Detail: reason}))
+	s.finish(sess, audit.Event{}, "tailpaw: "+reason, exitTooLong)
 }
 
 // serveSubsystem serves the named subsystem on a session channel. It is

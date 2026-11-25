@@ -9,8 +9,9 @@
 // is proven, so only an enrolled key gets in, apart from a pairing code
 // that buys a restricted session.
 //
-// Once in, a session can run a command, use SFTP, forward to the device's
-// own loopback services, and talk to the "tailpaw" subsystem.
+// Once in, a session can run a command, get a terminal and with it the
+// device's shell, use SFTP, forward to the device's own loopback services,
+// and talk to the "tailpaw" subsystem.
 package sshserver
 
 import (
@@ -68,8 +69,9 @@ type Options struct {
 	// Version is the server version string clients see. Empty means
 	// "Tailpaw".
 	Version string
-	// DefaultShell runs the commands of ordinary SSH sessions. Empty
-	// means shellrun.Default.
+	// DefaultShell runs the commands of ordinary SSH sessions, and is
+	// the shell a session with a terminal gets. Empty means
+	// shellrun.Default.
 	DefaultShell shellrun.Shell
 	// Tailpaw serves the "tailpaw" subsystem. Nil leaves the subsystem
 	// unavailable.
@@ -80,16 +82,30 @@ type Options struct {
 	// HandshakeTimeout bounds the time to complete the SSH handshake,
 	// authentication included. Zero means 15 seconds.
 	HandshakeTimeout time.Duration
+	// MaxSessions is how many ordinary sessions may run at once, command
+	// sessions and terminal sessions counted together. A session over the
+	// cap ends at once with exit code 126. Zero means 4. A task on the
+	// device has its own limit; this is only for classic sessions.
+	MaxSessions int
 	// Logf receives diagnostics, which are not the audit trail. Nil
 	// discards them.
 	Logf func(format string, args ...any)
 }
+
+// defaultMaxSessions is the cap on ordinary sessions when MaxSessions is
+// zero. It leaves room for a shell, a command and a transfer at the same
+// time without letting one client fill the device with processes.
+const defaultMaxSessions = 4
 
 // Server is the agent's SSH server. Serve it on one listener per origin.
 type Server struct {
 	opts    Options
 	gl      *gliderssh.Server
 	limiter *limiter
+	// slots counts the ordinary sessions that are running; the cap is
+	// checked and taken in one step, so two sessions arriving together
+	// cannot both find the last slot.
+	slots sessionSlots
 }
 
 // New creates a server. It listens nowhere until Serve is called.
@@ -109,10 +125,13 @@ func New(opts Options) (*Server, error) {
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = 15 * time.Second
 	}
+	if opts.MaxSessions <= 0 {
+		opts.MaxSessions = defaultMaxSessions
+	}
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
-	s := &Server{opts: opts, limiter: newLimiter(5, time.Minute, 5*time.Minute)}
+	s := &Server{opts: opts, limiter: newLimiter(5, time.Minute, 5*time.Minute), slots: sessionSlots{max: opts.MaxSessions}}
 
 	// Every subsystem goes through serveSubsystem, including unknown
 	// names, which the library would otherwise refuse without a word.
@@ -128,7 +147,7 @@ func New(opts Options) (*Server, error) {
 		Handler:                    s.handleSession,
 		PublicKeyHandler:           s.publicKeyAuth,
 		KeyboardInteractiveHandler: s.keyboardInteractiveAuth,
-		PtyCallback:                func(gliderssh.Context, gliderssh.Pty) bool { return false }, // until terminals land
+		PtyCallback:                s.admitPty,
 		ConnCallback:               s.connStarted,
 		ConnectionFailedCallback:   s.connFailed,
 		HandshakeTimeout:           opts.HandshakeTimeout,
