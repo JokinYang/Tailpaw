@@ -75,11 +75,43 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 
 ## 尚未验证（留到后续里程碑）
 
-- **Windows 防火墙提示与“公用”网络**：需要用真实的 agent 二进制绑定 `0.0.0.0`，届时会弹出系统提示，需人工配合。本机当前 Wi-Fi 正好是“公用”配置文件。
-- **Linux systemd 用户单元**：需要一个真实的 Linux 主机（WSL 里没有 systemd 用户会话）。
-- **Linux 伪终端**（`creack/pty`）：属于交互终端里程碑。
-- **`conhost --headless` 在 Windows 10 上**是否同样可用。
-- **从真正不同的网络经公网中继互连**：本机流量走了代理，时序数据不代表普通宽带。
+当时的清单，现状见下一节：
+
+- **Windows 防火墙提示与“公用”网络**：需要用真实的 agent 二进制绑定 `0.0.0.0`，届时会弹出系统提示，需人工配合。本机当前 Wi-Fi 正好是“公用”配置文件。（仍未做）
+- **Linux systemd 用户单元**：需要一个真实的 Linux 主机（WSL 里没有 systemd 用户会话）。（仍未做）
+- **Linux 伪终端**（`creack/pty`）：属于交互终端里程碑。（已完成，见第 23 项）
+- **`conhost --headless` 在 Windows 10 上**是否同样可用。（仍未做）
+- **从真正不同的网络经公网中继互连**：本机流量走了代理，时序数据不代表普通宽带。（仍未做）
+
+## M1–M9 期间的实测结论
+
+日期：2026-11-25。对应代码在 `internal/winproc`（`proc_windows_test.go` 的 `TestConPTYCtrlCReachesProgram`）、`internal/sshserver`（`pty_test.go`、`gone_test.go`）、`internal/tunnel`（`node_test.go`）、`internal/qr`（`qr_test.go`）、`internal/client`（`e2e_test.go`、`e2e_pty_test.go`）、`internal/cli`（`cli_*_test.go`）。
+
+| # | 验证项 | 结论 | 对实现的影响 |
+|---|---|---|---|
+| 14 | Windows 终端里的 Ctrl-C | `winproc` 原先给所有子进程加 `CREATE_NEW_PROCESS_GROUP` 标志。该标志的语义就是“让新进程组对 Ctrl-C 免疫”：带上它，写进伪控制台输入的中断字节（0x03）**到不了程序**（装了处理程序的同一子进程、同一伪控制台，三次独立测量一致）；去掉它，`ping` 在 Ctrl-C 之后 8 毫秒结束，状态码 `0xC000013A`（STATUS_CONTROL_C_EXIT） | 只有**管道**子进程带该标志；终端子进程不带 |
+| 15 | 终端输出的收尾 | `Wait` 返回时 conhost 还没写完最后一句：命令的最后一行是在程序退出**之后**才写出的。立刻关闭伪控制台会截掉它（4 次里丢 3 次）。`ClosePseudoConsole` 会等 conhost 把输出交出来，但此前 `Close` 紧接着就关闭了输出管道的读端，尾巴同样可能丢 | 新增 `Process.EndOutput`：关闭伪控制台但让读端自己读到 EOF 再关闭。顺序统一为 `Wait` → `Kill` → `EndOutput` → 读到 EOF → `Close` |
+| 16 | Ctrl-C 之后的按键 | 控制台处理 Ctrl-C 时会清空输入缓冲，紧跟着到达的按键被丢弃 | 交互测试在发完中断后先等程序停下再键入 |
+| 17 | 会话通道被单独关闭 | 只关会话通道、不断连接（多路复用客户端）时，连接的 ctx 不会结束，命令会一直跑下去 | `sshserver.sessionGone`：每秒发一个要应答的通道请求，通道关闭后它返回 EOF |
+| 18 | 设备已明确拒绝 | 设备拒绝本机钥匙（`auth_failed` 只可能在主机密钥校验之后发生）时，其余路不必等预算 | 赛跑在第一个 `auth_failed` 处先取消再收尾；实测一次拒绝从 8.2 秒降到 3 秒以内 |
+| 19 | 设备关机时的内嵌中继 | 设备不在时中继端口是关的，但隧道客户端会一直重连到预算用完 | 建隧道前先花至多 1.5 秒看一眼中继端口 |
+| 20 | 配对地址与二维码 | 中继区域 1/2/3/4 个节点时地址分别 238/320/401/482 字符；地址裁到两个节点后二维码从 53 行降到 45 行 × 89 列 | `Identity.WANAddr` 固定最多带两个节点 |
+| 21 | Windows 设备的 SFTP 路径 | 设备的 SFTP 服务端按 Unix 语义判断绝对路径：`C:\x`、`C:/x` 被当成相对路径拼到工作目录后面，只有 `/C:/x` 能用 | 客户端把盘符路径规范成 `/C:/…`，回显时再转回 `C:\…` |
+| 22 | 二进制尺寸 | 带 tailcat 的 74 个裁剪标签：Windows 30.6 MB / Linux 30.3 MB；不带标签 34.4 MB。隧道层（gVisor 网络栈、WireGuard、DERP 客户端）约占 18–20 MB | 发布用 `scripts/build.sh` |
+| 23 | Linux 伪终端 | WSL Ubuntu 20.04：17 个测试程序全部通过（终端测试开启）。经终端任务驱动 `python3 -i`（输入的表达式被求值、调整尺寸后程序读到新尺寸）与 `vim`（插入、保存、干净退出）均成功 | `tasks` 对终端的支持改为问 `winproc.ConsoleSupported()`（此前在非 Windows 平台写死为 false） |
+| 24 | 真实后台启动 | Windows 11：测试程序自身经 `conhost --headless` 再启动一次作为 agent，能被找到、配对、执行命令、停止，进程随之结束 | `tailpaw agent start` |
+| 25 | 真实 MCP 客户端 | Claude Code 2.1.332 以一次性 `--mcp-config` 接入，`list_devices` → `device_info` → `exec` 全部成功 | M4 验收 |
+
+## 待实机验证
+
+需要第二台机器、管理员权限或人工操作，尚未做：
+
+- **`tailpaw agent install` 的真实验收**（自启项、防火墙在专用与公用配置文件下各一次）。自动化覆盖到：确切的 netsh 命令、`--dry-run`、`doctor` 的全部判断；真实安装留给用户自己运行。
+- **断外网的同网段两机**：`discover` → `add --lan` → `exec`。同机回环覆盖了同样的代码路径，但没有真实的广播与防火墙。
+- **跨网络经公网中继**两机互连；`TAILPAW_TEST_PUBLIC_DERP=1` 的单机测试除外。
+- **Linux systemd 用户单元**（需要真实主机会话，WSL 里没有 systemd）。
+- **Windows 10**：`conhost --headless`、ConPTY 与挂起创建的组合。
+- **带界面的程序**在登录自启的会话里能否调试。
 
 ## 竞态检测（`go test -race`）
 
