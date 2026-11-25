@@ -270,17 +270,24 @@ func (a *Agent) serveControl(c *control) {
 			})
 			rpc.Serve(context.Background()) //nolint:errcheck // ends with the connection
 			// The command line went away. A window whose keys it was to
-			// confirm would let nobody in; it is closed. One opened with
-			// --yes stands.
-			if approver, ok := opened.Load().(clients.EnrollApprover); ok {
+			// confirm would let nobody in: it is closed with the terminal
+			// that was to confirm them. One opened with --yes stands, and
+			// keeps approving: that command returns at once, and the
+			// window is meant to outlive it.
+			if approver, ok := opened.Load().(clients.EnrollApprover); ok && !isAutoApprover(approver) {
 				a.clients.ClearApprover(approver)
-				if _, auto := approver.(clients.ApproveAll); !auto {
-					a.clients.ClosePairing()
-					a.audit.Log(audit.Event{Type: "pairing", Outcome: "ok", Detail: "window closed: the terminal that confirmed keys went away"}) //nolint:errcheck
-				}
+				a.clients.ClosePairing()
+				a.audit.Log(audit.Event{Type: "pairing", Outcome: "ok", Detail: "window closed: the terminal that confirmed keys went away"}) //nolint:errcheck
 			}
 		}()
 	}
+}
+
+// isAutoApprover reports whether a approves every key on the strength of
+// the pairing code.
+func isAutoApprover(a clients.EnrollApprover) bool {
+	_, auto := a.(clients.ApproveAll)
+	return auto
 }
 
 // controlAuth reads the token line from in and checks it, in constant time.

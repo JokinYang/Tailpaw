@@ -21,9 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tailscale/tailcat"
 	"tailpaw/internal/agent"
 	"tailpaw/internal/client"
 	"tailpaw/internal/clients"
+	"tailpaw/internal/pairing"
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/tunnel"
 	"tailpaw/internal/tunnel/tunneltest"
@@ -185,6 +187,17 @@ func (d *Device) DiscoverPort() int {
 // Name is the device's name.
 func (d *Device) Name() string { return d.name }
 
+// Stop ends the device's agent, as its process going away would. It is
+// safe to call more than once; the cleanup still registered runs into a
+// device that is already stopped.
+func (d *Device) Stop() {
+	if d.cancel != nil {
+		d.cancel()
+		<-d.done
+		d.cancel = nil
+	}
+}
+
 // HostKey is the device's SSH host key fingerprint.
 func (d *Device) HostKey() string { return d.Agent.HostKeyFingerprint() }
 
@@ -265,14 +278,23 @@ func (d *Device) openPairing(req agent.ControlPairRequest, handler ...func(agent
 }
 
 // PairingString is the device's pairing string, as `tailpaw agent pair`
-// shows it. It is empty while the device has no relay to be reached
-// through. It opens a window that approves keys by code alone, for a
-// minute.
+// shows it. It is empty while the device has no relay address, since it
+// has picked no public relay. It is put together from what the agent says
+// about itself, and opens no pairing window: a window approves keys, and
+// a test that is not about one should not have one open behind its back.
 func (d *Device) PairingString() string {
 	d.t.Helper()
 	conn := d.Control()
-	res := controlCall[agent.ControlPairRequest, agent.ControlPairResult](d, conn, agent.MethodAgentPair, agent.ControlPairRequest{Minutes: 1, Yes: true})
-	return res.Pairing
+	st := controlCall[agent.ControlPairRequest, agent.ControlStatus](d, conn, agent.MethodAgentStatus, agent.ControlPairRequest{})
+	info := pairing.Info{
+		Name: st.Name, Addr: tailcat.Addr(st.Device.Tunnel.WANAddr), HostKey: st.HostKey,
+		SSHPort: st.Device.LAN.SSHPort, DERPPort: st.Device.LAN.DERPPort, STUNPort: st.Device.LAN.STUNPort,
+		DERPCert: st.Device.Tunnel.DERPCert,
+	}
+	if info.Addr == "" || info.Validate() != nil {
+		return ""
+	}
+	return pairing.Encode(info)
 }
 
 // Revoke removes the client called name from the device. The device stays

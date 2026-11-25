@@ -254,9 +254,13 @@ func mustDevice(c *client.Client, name string) registry.Device {
 // addLAN pairs with a device on this LAN.
 func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name string) (registry.Device, error) {
 	// This computer's key is what the device will show its operator; the
-	// person here compares the two before the key is approved there.
-	fmt.Fprintf(st.opts.stdout(), "This computer's key: %s\n", c.Fingerprint())
-	fmt.Fprintf(st.opts.stdout(), "The device shows the same key when it is asked. Approve it there only if the two match.\n\n")
+	// person here compares the two before the key is approved there. A
+	// program reading --json has its own way to show it (tailpaw add
+	// prints nothing else then), so the lines are for a terminal only.
+	if !st.json {
+		fmt.Fprintf(st.opts.stdout(), "This computer's key: %s\n", c.Fingerprint())
+		fmt.Fprintf(st.opts.stdout(), "The device shows the same key when it is asked. Approve it there only if the two match.\n\n")
+	}
 	found, err := c.Discover(cmd.Context())
 	if err != nil {
 		return registry.Device{}, err
@@ -274,8 +278,9 @@ func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name s
 			open = append(open, f)
 		}
 	}
-	var names func([]client.Discovered) string
-	names = func(ds []client.Discovered) string {
+	// What went wrong is said with a stable code, since it is `tailpaw
+	// add --lan` that an agent runs after being told to pair.
+	names := func(ds []client.Discovered) string {
 		out := make([]string, 0, len(ds))
 		for _, f := range ds {
 			out = append(out, f.Device.Name)
@@ -283,24 +288,33 @@ func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name s
 		return strings.Join(out, ", ")
 	}
 	switch {
+	case pick != "" && len(open) == 0 && len(silent) > 0:
+		return registry.Device{}, &client.Error{Code: client.ErrPairingRequired,
+			Message: fmt.Sprintf("%s is found on this LAN but is not accepting pairings", names(silent)),
+			Hint:    "on the device, run `tailpaw agent pair`, then try again"}
 	case pick != "" && len(open) == 0:
-		if len(silent) > 0 {
-			return registry.Device{}, fmt.Errorf("%s is found on this LAN but is not accepting pairings; on it, run `tailpaw agent pair`", names(silent))
-		}
-		return registry.Device{}, errors.New("no device by that name is answering on this LAN")
+		return registry.Device{}, &client.Error{Code: client.ErrUnreachable, Retryable: true,
+			Message: fmt.Sprintf("no device named %q is answering on this LAN", pick),
+			Hint:    "is the device on, with `tailpaw agent run` on it?"}
 	case len(open) == 0 && len(silent) > 0:
-		return registry.Device{}, fmt.Errorf("the devices found here (%s) are not accepting pairings; on the device, run `tailpaw agent pair`", names(silent))
+		return registry.Device{}, &client.Error{Code: client.ErrPairingRequired,
+			Message: fmt.Sprintf("the devices found here (%s) are not accepting pairings", names(silent)),
+			Hint:    "on the device, run `tailpaw agent pair`, then try again"}
 	case len(open) == 0:
-		return registry.Device{}, errors.New("no device answered on this LAN; on it, run `tailpaw agent run` and `tailpaw agent pair`")
+		return registry.Device{}, &client.Error{Code: client.ErrUnreachable, Retryable: true,
+			Message: "no device answered on this LAN",
+			Hint:    "on the device, run `tailpaw agent run`, then `tailpaw agent pair`"}
 	case len(open) > 1:
-		return registry.Device{}, fmt.Errorf("several devices are accepting pairings (%s); choose one with --device", names(open))
+		return registry.Device{}, usageErr("several devices are accepting pairings (%s); choose one with --device", names(open))
 	}
 	target := open[0]
-	fmt.Fprintf(st.opts.stdout(), "Device %q at %s:\n", target.Device.Name, target.Source.Addr())
+	if !st.json {
+		fmt.Fprintf(st.opts.stdout(), "Device %q at %s:\n", target.Device.Name, target.Source.Addr())
+	}
 	if code == "" {
 		var err error
 		if code, err = st.prompt("Pairing code (shown by `tailpaw agent pair` on the device): "); err != nil {
-			return registry.Device{}, errors.New("give the pairing code with --code, or run in a terminal to be asked for it")
+			return registry.Device{}, usageErr("give the pairing code with --code, or run in a terminal to be asked for it")
 		}
 	}
 	return c.PairLAN(cmd.Context(), target, code, name)

@@ -263,11 +263,22 @@ var localNameRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 // Devices lists the paired devices.
 func (c *Client) Devices() []registry.Device { return c.reg.List() }
 
-// Device returns one paired device.
+// Device returns one paired device. An unknown name is an error whose
+// hint says which names there are, since a name is easy to get wrong.
 func (c *Client) Device(name string) (registry.Device, error) {
 	d, ok := c.reg.Get(name)
 	if !ok {
-		return d, fail(ErrDeviceNotFound, "no device named %q", name)
+		e := fail(ErrDeviceNotFound, "no device named %q", name)
+		if paired := c.reg.List(); len(paired) == 0 {
+			e.Hint = "no device is paired yet; run `tailpaw add`"
+		} else {
+			names := make([]string, 0, len(paired))
+			for _, p := range paired {
+				names = append(names, p.Name)
+			}
+			e.Hint = "paired devices: " + strings.Join(names, ", ")
+		}
+		return d, e
 	}
 	return d, nil
 }
@@ -433,6 +444,9 @@ type route struct {
 	// lanIP is the device's LAN address this route goes through, "" for
 	// the public relay.
 	lanIP string
+	// relay is "ip:port" of the device's embedded relay, for the route
+	// through it: it is looked at before a tunnel is built. "" otherwise.
+	relay string
 }
 
 // plan lists the routes to a device.
@@ -459,7 +473,10 @@ func (c *Client) plan(d registry.Device, opt ConnectOptions) []route {
 				continue
 			}
 			if addr, err := tunnel.RelayAddr(d.BaseAddr(), relay, d.DERPPort, d.STUNPort, d.DERPCert); err == nil {
-				routes = append(routes, route{path: registry.PathTunnelLAN, addr: addr, lanIP: ip})
+				routes = append(routes, route{
+					path: registry.PathTunnelLAN, addr: addr, lanIP: ip,
+					relay: net.JoinHostPort(ip, fmt.Sprint(d.DERPPort)),
+				})
 				candidates++
 			}
 		}
@@ -520,7 +537,9 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 				// it proved its host key, so it is the device, and no
 				// other route to it will answer any differently. There is
 				// no point in letting the tunnels run out their budgets,
-				// which is seconds an agent would wait for each call.
+				// which is seconds an agent would wait for each call: they
+				// are ended here, which is also what makes them report.
+				cancel()
 				drainOutcomes(outcomes, len(routes)-failed)
 				return nil, attempts, best
 			}
@@ -596,7 +615,7 @@ func (r route) display() string {
 	if r.path == registry.PathLANDirect {
 		return r.addr
 	}
-	return string(r.path)
+	return ""
 }
 
 // answered reports whether err is a device answering rather than staying
@@ -634,6 +653,13 @@ func telling(err error) int {
 // subsystem and a ping. A session that comes back has proved all of that.
 func (c *Client) connectOne(ctx context.Context, d registry.Device, rt route) (*Session, error) {
 	started := time.Now()
+	if rt.relay != "" {
+		// Before a network stack is built for it: a tunnel client that
+		// finds the relay gone retries for as long as it has budget.
+		if err := relayThere(ctx, rt.relay); err != nil {
+			return nil, err
+		}
+	}
 	var conn net.Conn
 	var tc *tunnel.Client
 	var err error
@@ -670,6 +696,29 @@ func (c *Client) connectOne(ctx context.Context, d registry.Device, rt route) (*
 	return s, nil
 }
 
+// relayLook bounds the look at the device's LAN relay before a tunnel is
+// built through it.
+const relayLook = 1500 * time.Millisecond
+
+// relayThere looks whether the device's embedded relay takes a connection
+// at all. It does not when the device is off, and a tunnel client that
+// finds no relay retries until its budget is over: seconds that an agent
+// would wait for every call to a device that is simply not there. One
+// look at the relay's port says the same in no time. The connection is
+// closed at once: the tunnel makes its own.
+func relayThere(ctx context.Context, relay string) error {
+	ctx, cancel := context.WithTimeout(ctx, relayLook)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", relay)
+	if err != nil {
+		e := failWith(err, ErrUnreachable, "the device's LAN relay takes no connection at %s", relay)
+		e.Retryable = true
+		return e
+	}
+	conn.Close() //nolint:errcheck // it was only looked at
+	return nil
+}
+
 // routeFailure names why a route could not even be opened.
 func routeFailure(ctx context.Context, rt route, err error) error {
 	var e *Error
@@ -704,7 +753,7 @@ func (c *Client) handshake(ctx context.Context, conn net.Conn, d registry.Device
 		HostKeyCallback: pinnedHostKey(d.HostKey),
 		Timeout:         handshakeBudget,
 	}
-	clientConn, chans, reqs, err := ssh.NewClientConn(conn, rt.display(), cc)
+	clientConn, chans, reqs, err := ssh.NewClientConn(conn, string(rt.path), cc)
 	if err != nil {
 		return nil, classifyHandshake(err, d, rt)
 	}

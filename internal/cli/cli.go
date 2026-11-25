@@ -69,17 +69,31 @@ type Options struct {
 	// registry and the SSH key. Nil means the user's configuration
 	// directory plus "tailpaw".
 	ClientDir func() string
+	// DiscoverPort is the UDP port devices answer discovery probes on.
+	// Zero means the usual one; tests set it, to a device they started
+	// on a port of its own.
+	DiscoverPort int
 }
 
 // Execute runs the command line and returns what to exit with; see ExitCode.
+//
+// Whatever goes wrong is reported once, here or by the command that saw
+// it: with --json that includes a command line cobra itself refused, an
+// unknown flag or command, which never reaches a command.
 func Execute(ctx context.Context, opts Options, args []string) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	root := NewRoot(opts)
+	st := &state{opts: opts, json: slices.Contains(args, "--json")}
+	root := newRoot(st)
 	root.SetArgs(args)
 	root.SetOut(opts.stdout())
 	root.SetErr(opts.stderr())
-	return root.ExecuteContext(ctx)
+	err := root.ExecuteContext(ctx)
+	var status ExitError
+	if err != nil && !errors.Is(err, errSilent) && !errors.As(err, &status) {
+		err = usageErr("%v", err) // what cobra refused: not a command's exit status
+	}
+	return failCmd(st, err)
 }
 
 func (o Options) stdout() io.Writer {
@@ -152,9 +166,12 @@ func (st *state) interactive() bool {
 	return isTerminal(os.Stdin)
 }
 
-// NewRoot builds the command tree.
+// NewRoot builds the command tree over opts.
 func NewRoot(opts Options) *cobra.Command {
-	st := &state{opts: opts}
+	return newRoot(&state{opts: opts})
+}
+
+func newRoot(st *state) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "tailpaw",
 		Short: "Let an AI agent debug software on remote devices",
@@ -162,7 +179,7 @@ func NewRoot(opts Options) *cobra.Command {
 			"remote device over SSH, reached directly on the LAN or through a tailcat\n" +
 			"tunnel. One binary, two roles: `tailpaw agent …` runs on the device,\n" +
 			"everything else runs where the agent is.",
-		Version:       opts.Version,
+		Version:       st.opts.Version,
 		SilenceUsage:  true, // the command has said what went wrong.
 		SilenceErrors: true,
 	}
@@ -239,7 +256,10 @@ func (st *state) emit(data any, human func(io.Writer)) error {
 // twice. What it returns makes the process exit with 1, or with a
 // command's own status when the error carries one.
 func failCmd(st *state, err error) error {
-	if err == nil || errors.Is(err, errSilent) {
+	if err == nil {
+		return nil // success, and the exit status says so
+	}
+	if errors.Is(err, errSilent) {
 		return errSilent
 	}
 	var ee ExitError
@@ -312,7 +332,9 @@ func usageErr(format string, args ...any) error {
 
 // openClient opens the local tool's data.
 func (st *state) openClient(discoverTimeout time.Duration) (*client.Client, error) {
-	return client.Open(client.Config{DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout})
+	return client.Open(client.Config{
+		DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout, DiscoverPort: st.opts.DiscoverPort,
+	})
 }
 
 // deviceName settles which device a command is about: the positional

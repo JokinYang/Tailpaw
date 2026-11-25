@@ -217,7 +217,9 @@ func TestPairOverLAN(t *testing.T) {
 		// unanswered, which is reported along with the refusals.
 		refused := 0
 		for _, a := range attempts {
-			if a.Address == "" {
+			// A tunnel route's address is a credential, and says so by
+			// being left out; a LAN address is one.
+			if has := a.Address != ""; has != (a.Path == "lan-direct") {
 				t.Errorf("attempt = %+v", a)
 			}
 			if a.Code == client.ErrAuthFailed {
