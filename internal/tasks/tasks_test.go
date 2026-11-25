@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tailpaw/internal/shellrun"
+	_ "tailpaw/internal/testenv" // the shells tests start leave the user's own alone
 )
 
 // cmdSpec is a Spec that runs a cmd.exe command line on Windows and a POSIX
@@ -506,6 +507,66 @@ func TestStdin(t *testing.T) {
 	}
 	if err := closedTask.Resize(80, 24); !errors.Is(err, ErrNotTTY) {
 		t.Errorf("resizing a task without a terminal = %v, want ErrNotTTY", err)
+	}
+}
+
+// TestClosingTheInput is CloseInput asked for what is so already, and
+// asked before there was anything to close. What is asked for is a state,
+// the input at its end, so neither is wrong: a task fed its last line and
+// closed in one call often reads that line and ends in the moment between
+// the two, and that was an error. A task still queued has no stdin yet,
+// and gets EOF the moment it starts.
+func TestClosingTheInput(t *testing.T) {
+	r := newRegistry(t, t.TempDir(), Limits{MaxRunning: 1, DefaultTimeout: time.Minute, SpillBytes: -1, KeepFinished: 10})
+	reader := cmdSpec(`findstr /n "^"`, "cat")
+	reader.Stdin = true
+
+	// A task that ended without reading its input to the end.
+	echo := cmdSpec("echo done", "echo done")
+	echo.Stdin = true
+	ended := start(t, r, echo)
+	finished(t, ended)
+	if err := ended.CloseInput(); err != nil {
+		t.Errorf("closing the stdin of a task that finished = %v, want nothing wrong", err)
+	}
+	// Its input is still not one to write to.
+	if _, err := ended.WriteInput([]byte("late\n")); !errors.Is(err, ErrClosed) {
+		t.Errorf("writing to a task that finished = %v, want ErrClosed", err)
+	}
+
+	// Closed already: closing again is nothing, and was an error.
+	cat := start(t, r, reader)
+	if _, err := cat.WriteInput([]byte("line\n")); err != nil {
+		t.Fatalf("WriteInput: %v", err)
+	}
+	if err := cat.CloseInput(); err != nil {
+		t.Fatalf("CloseInput: %v", err)
+	}
+	if err := cat.CloseInput(); err != nil {
+		t.Errorf("closing the stdin again = %v, want nothing wrong", err)
+	}
+	if info := finished(t, cat); info.Outcome != OutcomeSuccess {
+		t.Errorf("the task = %+v", info)
+	}
+
+	// Queued behind a running task: nothing to write to yet, and EOF
+	// comes with the start.
+	start(t, r, sleepSpec(2*time.Second))
+	queued := start(t, r, reader)
+	if queued.Status() != StatusQueued {
+		t.Fatalf("with the only slot taken, the task is %s, want queued", queued.Status())
+	}
+	if _, err := queued.WriteInput([]byte("early\n")); !errors.Is(err, ErrNotStarted) {
+		t.Errorf("writing to a queued task = %v, want ErrNotStarted", err)
+	}
+	if err := queued.CloseInput(); err != nil {
+		t.Fatalf("closing the stdin of a queued task = %v", err)
+	}
+	// It ends by itself once it starts, with nothing read: the stdin was
+	// at EOF from its first read on, not left open for good.
+	finished(t, queued)
+	if got := norm(readAll(t, queued, Stdout)); got != "" {
+		t.Errorf("a queued task whose stdin was closed read %q, want nothing", got)
 	}
 }
 

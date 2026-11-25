@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/shellrun"
@@ -16,23 +18,53 @@ import (
 // 1 MiB and base64 makes data four thirds larger.
 const maxOutputBytes = 384 << 10
 
+// lineSlack is how near the end of a piece of output a line end has to be
+// for the piece to stop after it, and how near its beginning a line start
+// has to be for it to begin there. A piece cut inside a line has the next
+// one begin in the middle of it, and whoever reads text by the line, to
+// tell UTF-8 from GB18030, cannot read half of one.
+const lineSlack = 8 << 10
+
 var errNoTask = protocol.NewError(protocol.CodeTaskNotFound, "no task with that id")
+
+// started is told of a program the moment it starts, or the moment it is
+// known that it will not: the command, the task it became, and for one
+// that did not start, why. The audit trail is written from it, so that a
+// command is on record while it runs, and not only once a call which may
+// wait minutes for it has returned.
+type started func(command, task string, err error)
+
+// tell reports to a hook, when there is one.
+func tell(onStart started, command, task string, err error) {
+	if onStart != nil {
+		onStart(command, task, err)
+	}
+}
 
 // taskStart starts a task and, when asked to, waits for it to finish and
 // brings back its output in the same round trip.
 func (a *Agent) taskStart(ctx context.Context, raw json.RawMessage) (any, error) { //nolint:dupl // the handlers share their shape on purpose
+	return a.startTask(ctx, raw, nil)
+}
+
+func (a *Agent) startTask(ctx context.Context, raw json.RawMessage, onStart started) (any, error) {
 	var req protocol.TaskStartRequest
 	if err := protocol.DecodeParams(raw, &req); err != nil {
+		tell(onStart, "", "", err)
 		return nil, err
 	}
 	spec, err := a.spec(req)
 	if err != nil {
+		tell(onStart, req.Command, "", err)
 		return nil, err
 	}
 	task, err := a.tasks.Start(spec)
 	if err != nil {
-		return nil, protocol.NewError(protocol.CodeSpawnError, "%v", err)
+		err = protocol.NewError(protocol.CodeSpawnError, "%v", err)
+		tell(onStart, req.Command, "", err)
+		return nil, err
 	}
+	tell(onStart, req.Command, string(task.Info().ID), nil)
 	res := protocol.TaskStartResult{Task: taskInfo(task.Info())}
 	if req.WaitS <= 0 {
 		return res, nil
@@ -156,14 +188,105 @@ func (a *Agent) taskOutput(ctx context.Context, raw json.RawMessage) (any, error
 	if max <= 0 || int64(max) > maxOutputBytes {
 		max = maxOutputBytes
 	}
-	if len(c.Data) > max {
+	switch {
+	case len(c.Data) > max:
 		// Less came back than the stream holds from Start on, so there is
 		// more after Next and the stream is not at its end yet.
-		c.Data = c.Data[:max]
-		c.Next = c.Start + int64(max)
-		c.EOF = false
+		c = cutPage(c, max)
+	case !c.EOF:
+		// Everything there is, and more may come: the last character may
+		// be still being written.
+		c = holdBack(c)
 	}
 	return protocol.TaskOutputResult{Data: c.Data, Start: c.Start, Next: c.Next, Reset: c.Reset, EOF: c.EOF}, nil
+}
+
+// cutPage shortens a page of output to at most max bytes. It ends after a
+// line where there is one that near its end, and otherwise on the edge of
+// a character, so that the page reads as whole lines, or as whole
+// characters of one line longer than the page. What is left out is read
+// from Next on.
+func cutPage(c tasks.Chunk, max int) tasks.Chunk {
+	end := lineEnd(c.Data, max)
+	c.Data, c.Next, c.EOF = c.Data[:end], c.Start+int64(end), false
+	return c
+}
+
+// holdBack keeps in a page the beginning of a character whose rest is yet
+// to come: sent as they are, those bytes would be read as text now and the
+// rest of the character as text after, and neither reads right. The page
+// ends just before them, and they are read from Next with what follows.
+// Nothing comes back when they are all there is: there is nothing whole
+// to send yet.
+func holdBack(c tasks.Chunk) tasks.Chunk {
+	if n := danglingUTF8(c.Data); n > 0 {
+		c.Data, c.Next = c.Data[:len(c.Data)-n], c.Next-int64(n)
+	}
+	return c
+}
+
+// lineEnd is where a piece of output, of which data holds at least the
+// first limit bytes, ends its last whole line: after the last newline
+// within lineSlack of limit. Where there is none that near, it is the
+// edge of the last whole character. It is never 0: a page has a first
+// character to give even when that character is longer than the page, and
+// so may be up to three bytes longer than asked for.
+func lineEnd(data []byte, limit int) int {
+	lo := max(1, limit-lineSlack)
+	if i := bytes.LastIndexByte(data[lo:limit], '\n'); i >= 0 {
+		return lo + i + 1
+	}
+	n := danglingUTF8(data[:limit])
+	if n == 0 || n < limit {
+		return limit - n
+	}
+	// All of it is the beginning of one character: the piece is that
+	// character, as far as it has been written.
+	return min(limit+utf8Length(data[0])-n, len(data))
+}
+
+// utf8Length is how many bytes a character beginning with c has in UTF-8;
+// one for what begins none.
+func utf8Length(c byte) int {
+	switch {
+	case c >= 0xF0 && c <= 0xF4:
+		return 4
+	case c >= 0xE0 && c <= 0xEF:
+		return 3
+	case c >= 0xC2 && c <= 0xDF:
+		return 2
+	}
+	return 1
+}
+
+// charStart is where a piece of output that may begin inside a character
+// begins one: the first byte that is not the continuation of a character
+// begun before it.
+func charStart(data []byte) int {
+	i := 0
+	for i < len(data) && !utf8.RuneStart(data[i]) {
+		i++
+	}
+	return i
+}
+
+// danglingUTF8 is how many bytes at the end of b begin a UTF-8 character
+// whose rest is not there yet: 0 when b ends on a character. It is 0 too
+// when what comes before is not UTF-8: in GB18030 a byte that would begin
+// a UTF-8 character is as likely the second half of one that is whole.
+func danglingUTF8(b []byte) int {
+	for k := 1; k <= 4 && k <= len(b); k++ {
+		c := b[len(b)-k]
+		if !utf8.RuneStart(c) {
+			continue // the continuation of a character begun before
+		}
+		want := utf8Length(c)
+		if k < want && utf8.Valid(b[:len(b)-k]) {
+			return k
+		}
+		return 0
+	}
+	return 0
 }
 
 // stream maps a wire stream name to the task's stream. A task without a
@@ -258,7 +381,10 @@ func (a *Agent) taskRemove(ctx context.Context, raw json.RawMessage) (any, error
 	}
 }
 
-// taskCloseInput gives a task EOF on its stdin.
+// taskCloseInput gives a task EOF on its stdin. One that has finished, or
+// whose stdin is at EOF already, is left as it is and nothing is wrong: a
+// task fed its last line and closed in one call often reads that line and
+// ends in the moment between the two.
 func (a *Agent) taskCloseInput(_ context.Context, raw json.RawMessage) (any, error) {
 	var req protocol.TaskCloseInputRequest
 	if err := protocol.DecodeParams(raw, &req); err != nil {
@@ -281,14 +407,19 @@ func (a *Agent) taskCloseInput(_ context.Context, raw json.RawMessage) (any, err
 
 // ptyOpen is task.start for a terminal: it answers at once.
 func (a *Agent) ptyOpen(ctx context.Context, raw json.RawMessage) (any, error) {
+	return a.openTerminal(ctx, raw, nil)
+}
+
+func (a *Agent) openTerminal(ctx context.Context, raw json.RawMessage, onStart started) (any, error) {
 	var req protocol.PtyOpenRequest
 	if err := protocol.DecodeParams(raw, &req); err != nil {
+		tell(onStart, "", "", err)
 		return nil, err
 	}
-	return a.taskStart(ctx, mustJSON(protocol.TaskStartRequest{
+	return a.startTask(ctx, mustJSON(protocol.TaskStartRequest{
 		Command: req.Command, Shell: req.Shell, Dir: req.Dir, Env: req.Env, Encoding: req.Encoding,
 		TTY: true, Cols: req.Cols, Rows: req.Rows, TimeoutS: req.TimeoutS,
-	}))
+	}), onStart)
 }
 
 // ptyRead is task.output on the terminal's stream.
@@ -319,6 +450,8 @@ func inputError(err error) error {
 		return protocol.NewError(protocol.CodeInvalidParams, "the task's stdin is closed or the task has finished")
 	case errors.Is(err, tasks.ErrStdinNotOpen):
 		return protocol.NewError(protocol.CodeInvalidParams, "the task was not started with stdin; set stdin in task.start")
+	case errors.Is(err, tasks.ErrNotStarted):
+		return protocol.NewError(protocol.CodeInvalidParams, "the task is queued behind the running ones and has no stdin yet; it opens when the task starts")
 	default:
 		return protocol.NewError(protocol.CodeInternalError, "%v", err)
 	}
@@ -354,10 +487,32 @@ func truncateStream(task *tasks.Task, st tasks.Stream, limit int64) protocol.Tru
 		return protocol.Truncated{Data: c.Data, Total: total}
 	}
 	half := limit / 2
+	// The head ends after a line and the tail begins at one, wherever
+	// there are any: what is left out is whole lines, and what is kept
+	// reads as whole ones, each on its own. A line longer than its half is
+	// cut at the edge of a character.
 	head := task.Read(st, 0, int(half))
-	tail := task.Read(st, total-half, int(half))
-	data := make([]byte, 0, len(head.Data)+len(tail.Data))
-	data = append(data, head.Data...)
-	data = append(data, tail.Data...)
+	kept := lineEnd(head.Data, len(head.Data))
+	room := limit - int64(kept)
+	window := task.Read(st, max(int64(kept), total-room-lineSlack), 0)
+	w := window.Data
+	var tail []byte
+	// A line end near where the tail's room begins from the end, so that
+	// the tail is no longer than that room.
+	lo := max(0, len(w)-int(room)-1)
+	if i := bytes.IndexByte(w[lo:min(len(w), lo+lineSlack)], '\n'); i >= 0 {
+		tail = w[lo+i+1:]
+	} else if len(w) > int(room) {
+		// None that near: the last of the room, begun at a character.
+		from := len(w) - int(room)
+		tail = w[from+charStart(w[from:]):]
+	} else {
+		// All there is after the head, and it fits: it begins where the
+		// head ended, on a line or a character.
+		tail = w[charStart(w):]
+	}
+	data := make([]byte, 0, kept+len(tail))
+	data = append(data, head.Data[:kept]...)
+	data = append(data, tail...)
 	return protocol.Truncated{Data: data, Truncated: true, Total: total}
 }

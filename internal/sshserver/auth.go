@@ -44,6 +44,9 @@ type Access struct {
 	// Remote is the address the connection came from: a LAN address, or
 	// a tunnel address for a connection through a tunnel.
 	Remote string
+	// Peer is the tunnel node key the connection came through, for one
+	// that came through a tunnel.
+	Peer string
 }
 
 // EnrollAllowed reports whether this connection may enroll a key: only one
@@ -52,10 +55,8 @@ func (a Access) EnrollAllowed() bool { return a.Level == AccessPairingCode }
 
 // SessionAccess reports what the connection behind a session proved.
 func SessionAccess(ctx gliderssh.Context) Access {
-	a := Access{Origin: originOf(ctx), User: ctx.User()}
-	if addr := ctx.RemoteAddr(); addr != nil {
-		a.Remote = addr.String()
-	}
+	src := sourceOf(ctx)
+	a := Access{Origin: src.Origin, Remote: src.Remote, Peer: src.Peer, User: ctx.User()}
 	ctx.Lock()
 	defer ctx.Unlock()
 	if lvl, _ := ctx.Value(ctxKeyAuth).(authLevel); lvl != authNone {
@@ -65,6 +66,30 @@ func SessionAccess(ctx gliderssh.Context) Access {
 		}
 	}
 	return a
+}
+
+// CommandEvent is the audit event of a program which a session started on
+// the device some other way than as an exec of its own: through the
+// tailpaw subsystem, which is how tasks are started. It says what ran the
+// way the record of an exec session does, so that every command has a
+// line that starts with "exec". For one that started, task is the id of
+// the task it became, and what became of it is in the device's task
+// records; for one that did not, err says why.
+func CommandEvent(sess gliderssh.Session, command string, terminal bool, task string, err error) audit.Event {
+	detail := "exec " + truncate(command, maxAuditedCommand)
+	if terminal {
+		detail = "shell (pty)" // the user's shell and nothing else, as a session's is recorded
+		if command != "" {
+			detail = "exec " + truncate(command, maxAuditedCommand) + " (pty)"
+		}
+	}
+	ev := audit.Event{Type: "task", Outcome: "ok", Task: task, Detail: detail}
+	if err != nil {
+		ev.Outcome, ev.Task, ev.Detail = "failed", "", ev.Detail+": "+err.Error()
+	}
+	a := SessionAccess(sess.Context())
+	ev.Origin, ev.Remote, ev.Peer, ev.User, ev.Client = a.Origin.String(), a.Remote, a.Peer, sess.User(), a.Client
+	return ev
 }
 
 var errDenied = errors.New("permission denied")

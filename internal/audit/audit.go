@@ -14,7 +14,7 @@ import (
 // Event is one audit record. Which fields are set depends on Type.
 type Event struct {
 	Time   time.Time `json:"time"`
-	Type   string    `json:"type"`             // connect, auth, enroll, session, forward
+	Type   string    `json:"type"`             // connect, auth, enroll, session, task, forward
 	Origin string    `json:"origin,omitempty"` // lan, tunnel-wan, tunnel-lan
 	Remote string    `json:"remote,omitempty"` // address the connection came from
 	// Peer is the tunnel node key a connection came through, for one that
@@ -31,6 +31,10 @@ type Event struct {
 	// Detail says what happened: the auth method, the subsystem, the
 	// command, the forward target, or why something was refused.
 	Detail string `json:"detail,omitempty"`
+	// Task is the id of the task an event is about: a command which a
+	// session started as one, which is how the tailpaw subsystem runs
+	// them. What became of the task is in the device's task records.
+	Task string `json:"task,omitempty"`
 
 	ExitCode   *int  `json:"exit_code,omitempty"`
 	DurationMS int64 `json:"duration_ms,omitempty"`

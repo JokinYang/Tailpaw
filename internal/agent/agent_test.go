@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -39,10 +41,16 @@ func newKey(t *testing.T) testKey {
 	return testKey{Signer: signer, pub: pk}
 }
 
-// startAgent runs an agent on the loopback interface until the test ends.
+// startAgent runs an agent on the loopback interface until the test ends,
+// and returns once both of its listeners are up: SSH, and the control
+// channel, which comes up after it.
+//
+// Nothing here listens on the other interfaces: an agent that does is on
+// the LAN for as long as the test runs, and Windows asks about it with a
+// firewall prompt for every new test binary.
 func startAgent(t *testing.T, configure func(*Config)) *Agent {
 	t.Helper()
-	cfg := Config{DataDir: t.TempDir(), Name: "bench-01", Version: "0.1.0-test", SSHPort: 0, DiscoverPort: -1}
+	cfg := Config{DataDir: t.TempDir(), Name: "bench-01", Version: "0.1.0-test", SSHBind: "127.0.0.1:0", SSHPort: 0, DiscoverPort: -1}
 	if configure != nil {
 		configure(&cfg)
 	}
@@ -52,22 +60,38 @@ func startAgent(t *testing.T, configure func(*Config)) *Agent {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	stopped := make(chan error, 1) // why Run came back, when it was not told to
 	go func() {
-		a.Run(ctx) //nolint:errcheck
+		stopped <- a.Run(ctx)
 		close(done)
 	}()
 	t.Cleanup(func() {
 		cancel()
 		<-done
 	})
+	// The file is what says the control channel is up; it is read from
+	// disk, not out of the agent, which owns its fields.
+	controlFile := filepath.Join(cfg.DataDir, ControlFile)
 	deadline := time.Now().Add(10 * time.Second)
-	for a.Addr() == nil {
+	for a.Addr() == nil || !fileExists(controlFile) {
+		// An agent that gave up says why: that is worth more than ten
+		// seconds of waiting for something that will not come.
+		select {
+		case err := <-stopped:
+			t.Fatalf("the agent did not start: %v", err)
+		default:
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("the agent did not start listening")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	return a
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // enroll registers a key with the agent and returns it.

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -204,18 +206,49 @@ func (t *Task) WriteInput(p []byte) (int, error) {
 	return w.Write(p)
 }
 
-// CloseInput gives the task EOF on its stdin.
+// CloseInput gives the task EOF on its stdin. A task that was not started
+// with one is ErrStdinNotOpen. What is asked for is a state, the input at
+// its end, so nothing else is an error: one whose input is at EOF already,
+// closed before or by the task ending, is left as it is, and one still
+// queued gets EOF the moment it starts. A terminal that was not started
+// yet has no input to close, and is ErrNotStarted.
 func (t *Task) CloseInput() error {
-	w, err := t.input()
-	if err != nil {
-		return err
-	}
 	t.mu.Lock()
+	if t.spec.TTY == nil && !t.spec.Stdin {
+		t.mu.Unlock()
+		return ErrStdinNotOpen
+	}
+	var w io.WriteCloser
+	switch {
+	case t.stdinClosed || t.status == StatusFinished:
+		t.mu.Unlock()
+		return nil
+	case t.status != StatusRunning || t.proc == nil:
+		// Queued. Taken under the lock: a process that ended in the
+		// meantime has no stdin left to close.
+		if t.spec.TTY != nil {
+			t.mu.Unlock()
+			return ErrNotStarted
+		}
+	case t.spec.TTY != nil:
+		w = t.proc.ConsoleIn()
+	default:
+		w = t.proc.Stdin()
+	}
 	t.stdinClosed = true
 	t.mu.Unlock()
-	return w.Close()
+	if w == nil {
+		return nil // queued, or ended: launch gives a queued task its EOF
+	}
+	if err := w.Close(); err != nil && !errors.Is(err, fs.ErrClosed) {
+		return err
+	}
+	return nil
 }
 
+// input is where the task's input goes. A task that was not started with
+// stdin is ErrStdinNotOpen; one whose stdin was closed, or that finished,
+// is ErrClosed; one still queued, with no process yet, is ErrNotStarted.
 func (t *Task) input() (io.WriteCloser, error) {
 	t.mu.Lock()
 	proc, status, closed := t.proc, t.status, t.stdinClosed
@@ -223,8 +256,11 @@ func (t *Task) input() (io.WriteCloser, error) {
 	if t.spec.TTY == nil && !t.spec.Stdin {
 		return nil, ErrStdinNotOpen
 	}
-	if closed || status != StatusRunning || proc == nil {
+	switch {
+	case closed || status == StatusFinished:
 		return nil, ErrClosed
+	case status != StatusRunning || proc == nil:
+		return nil, ErrNotStarted
 	}
 	if t.spec.TTY != nil {
 		return proc.ConsoleIn(), nil
@@ -298,11 +334,16 @@ func (t *Task) launch() error {
 	t.status = StatusRunning
 	t.startedAt = t.reg.now()
 	// Kill may have arrived after the slot was taken but before there was
-	// a process to kill.
-	killed := t.killed
+	// a process to kill. So may the end of the input.
+	killed, stdinClosed := t.killed, t.stdinClosed
 	t.mu.Unlock()
 	if killed {
 		proc.Kill() //nolint:errcheck
+	}
+	if stdinClosed && t.spec.TTY == nil {
+		// Asked for while the task was queued: the process reads EOF from
+		// its first read on.
+		proc.Stdin().Close() //nolint:errcheck // a stdin already gone is at its end
 	}
 
 	if t.timeout > 0 {

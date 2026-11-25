@@ -193,7 +193,8 @@ type PairOpenRequest struct {
 
 // PairOpenResult is what device.pair_open returns.
 type PairOpenResult struct {
-	// ExpiresAt is when the window closes.
+	// ExpiresAt is when the pairing code stops working. It is not when
+	// the window closes: that is agent.pair's window_until.
 	ExpiresAt time.Time `json:"expires_at"`
 }
 

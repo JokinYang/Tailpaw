@@ -497,7 +497,18 @@ func (a *Agent) tailpawSubsystem(sess gliderssh.Session) {
 	conn.Handle(protocol.MethodDevicePairOpen, func(_ context.Context, raw json.RawMessage) (any, error) {
 		return a.devicePairOpen(access, raw)
 	})
-	conn.Handle(protocol.MethodTaskStart, a.taskStart)
+	// Every command is to be on record, and this is how most of them
+	// arrive: as tasks through the tailpaw subsystem, not as sessions of
+	// their own. The audit trail names each as it starts, under the
+	// client's name; what became of it is kept with the task.
+	onRecord := func(terminal bool) started {
+		return func(command, task string, err error) {
+			a.audit.Log(sshserver.CommandEvent(sess, command, terminal, task, err)) //nolint:errcheck // the logger keeps its first error
+		}
+	}
+	conn.Handle(protocol.MethodTaskStart, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return a.startTask(ctx, raw, onRecord(false))
+	})
 	conn.Handle(protocol.MethodTaskList, a.taskList)
 	conn.Handle(protocol.MethodTaskGet, a.taskGet)
 	conn.Handle(protocol.MethodTaskOutput, a.taskOutput)
@@ -506,7 +517,9 @@ func (a *Agent) tailpawSubsystem(sess gliderssh.Session) {
 	conn.Handle(protocol.MethodTaskResize, a.taskResize)
 	conn.Handle(protocol.MethodTaskKill, a.taskKill)
 	conn.Handle(protocol.MethodTaskRemove, a.taskRemove)
-	conn.Handle(protocol.MethodPtyOpen, a.ptyOpen)
+	conn.Handle(protocol.MethodPtyOpen, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return a.openTerminal(ctx, raw, onRecord(true))
+	})
 	conn.Handle(protocol.MethodPtyRead, a.ptyRead)
 	conn.Handle(protocol.MethodPtyWrite, a.taskWrite)
 	conn.Handle(protocol.MethodPtyResize, a.taskResize)

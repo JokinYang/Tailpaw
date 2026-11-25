@@ -78,7 +78,7 @@ func (s *Server) runTerminal(sess gliderssh.Session, client string, pty gliderss
 	cmd := sess.RawCommand()
 	kind := "shell (pty)"
 	if cmd != "" {
-		kind = "exec " + truncate(cmd, 2048) + " (pty)"
+		kind = "exec " + truncate(cmd, maxAuditedCommand) + " (pty)"
 	}
 	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: kind}))
 
@@ -202,8 +202,9 @@ func (s *Server) runTerminal(sess gliderssh.Session, client string, pty gliderss
 	if code < 0 {
 		code = 1
 	}
-	sess.Exit(code) //nolint:errcheck
+	// The record comes before the exit status, as for a command.
 	end(audit.Event{Outcome: "ok"}, code)
+	sess.Exit(code) //nolint:errcheck
 }
 
 // terminalOptions returns the options that start the session's program on a

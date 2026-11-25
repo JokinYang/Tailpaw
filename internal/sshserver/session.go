@@ -14,6 +14,7 @@ import (
 	gliderssh "github.com/tailscale/gliderssh"
 
 	"tailpaw/internal/audit"
+	"tailpaw/internal/sftpwire"
 	"tailpaw/internal/shellrun"
 )
 
@@ -27,6 +28,9 @@ const (
 // limit is what a Windows process command line can carry once PowerShell
 // has encoded the script.
 const maxCommandBytes = 8 << 10
+
+// maxAuditedCommand is how much of a command the audit trail carries.
+const maxAuditedCommand = 2048
 
 // drainGrace is how long output is still collected after the command has
 // exited. A process the command started can escape the kill by moving to
@@ -150,10 +154,19 @@ func (s *Server) handleSFTP(sess gliderssh.Session, client string) {
 	if home, err := os.UserHomeDir(); err == nil {
 		opts = append(opts, sftp.WithServerWorkingDirectory(home))
 	}
+	// On Windows the requests are read through sftpwire, so that a client
+	// which names a file as a person writes it, "C:/x", reaches the file:
+	// the server would take that for a relative path. It wants "/C:/x",
+	// which is what that becomes.
+	var rwc io.ReadWriteCloser = sess
 	if runtime.GOOS == "windows" {
+		rwc = struct {
+			io.Reader
+			io.WriteCloser
+		}{sftpwire.NewReader(sess), sess}
 		opts = append(opts, sftp.WindowsRootEnumeratesDrives())
 	}
-	srv, err := sftp.NewServer(sess, opts...)
+	srv, err := sftp.NewServer(rwc, opts...)
 	if err != nil {
 		s.finish(sess, audit.Event{Outcome: "failed", Detail: "sftp: " + err.Error()}, "tailpaw: cannot start the SFTP server", exitSpawnError)
 		return
@@ -173,11 +186,13 @@ func (s *Server) handleSFTP(sess gliderssh.Session, client string) {
 	default:
 		ev.Outcome = "ok"
 	}
-	sess.Exit(code) //nolint:errcheck
-	srv.Close()
+	// Recorded before the exit status goes out, which still has to go out
+	// before the channel closes (see above).
 	ev.DurationMS = time.Since(start).Milliseconds()
 	ev.ExitCode = &code
 	s.log(s.sessionEvent(sess, client, ev))
+	sess.Exit(code) //nolint:errcheck
+	srv.Close()
 }
 
 // sessionEnv turns the environment the client asked for into entries for
@@ -199,7 +214,7 @@ func sessionEnv(sess gliderssh.Session) []string {
 func (s *Server) runCommand(sess gliderssh.Session, client string) {
 	start := time.Now()
 	cmd := sess.RawCommand()
-	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "exec " + truncate(cmd, 2048)}))
+	s.log(s.sessionEvent(sess, client, audit.Event{Outcome: "ok", Detail: "exec " + truncate(cmd, maxAuditedCommand)}))
 
 	end := func(ev audit.Event, code int) {
 		ev.DurationMS = time.Since(start).Milliseconds()
@@ -280,6 +295,9 @@ func (s *Server) runCommand(sess gliderssh.Session, client string) {
 	proc.Close()
 
 	sess.CloseWrite() //nolint:errcheck // EOF
-	sess.Exit(code)   //nolint:errcheck
+	// The record of how the session ended goes into the audit trail before
+	// the client is told how it ended: whoever acts on the exit status and
+	// then reads the trail finds it there.
 	end(audit.Event{Outcome: "ok", Detail: ""}, code)
+	sess.Exit(code) //nolint:errcheck
 }

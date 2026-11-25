@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tailpaw/internal/audit"
+	_ "tailpaw/internal/testenv" // the shells tests start leave the user's own alone
 )
 
 // expectBuffer collects what a session writes and waits for text to turn

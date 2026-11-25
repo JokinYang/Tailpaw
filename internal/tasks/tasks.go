@@ -74,6 +74,7 @@ var (
 	ErrRunning        = errors.New("tasks: task is still running")
 	ErrClosed         = errors.New("tasks: stdin is closed")
 	ErrStdinNotOpen   = errors.New("tasks: the task was not started with stdin open")
+	ErrNotStarted     = errors.New("tasks: the task is queued, not started yet")
 	ErrNotTTY         = errors.New("tasks: the task has no terminal")
 	ErrRegistryClosed = errors.New("tasks: registry is closed")
 )
