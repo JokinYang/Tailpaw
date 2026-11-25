@@ -54,6 +54,8 @@ type harness struct {
 	agentDir     string
 	clientDir    string
 	discoverPort int
+	// input is what commands read on their standard input; empty by default.
+	input string
 }
 
 func newHarness(t *testing.T, device *testutil.Device) *harness {
@@ -129,7 +131,7 @@ func (h *harness) execute(ctx context.Context, flags, args []string) result {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	var out, errOut bytes.Buffer
-	err := Execute(ctx, h.options(strings.NewReader(""), &out, &errOut), append(append([]string{}, flags...), args...))
+	err := Execute(ctx, h.options(strings.NewReader(h.input), &out, &errOut), append(append([]string{}, flags...), args...))
 	r := result{out: out.String(), errOut: errOut.String(), exit: ExitCode(err)}
 	// A --json result is one JSON object on stdout, whose ok says what
 	// the exit status says.
@@ -165,7 +167,7 @@ func (h *harness) start(args ...string) *running {
 	r := &running{cancel: cancel, stdout: &syncBuffer{}, done: make(chan error, 1)}
 	errOut := &syncBuffer{}
 	go func() {
-		r.done <- Execute(ctx, h.options(strings.NewReader(""), r.stdout, errOut), args)
+		r.done <- Execute(ctx, h.options(strings.NewReader(h.input), r.stdout, errOut), args)
 	}()
 	h.t.Cleanup(func() {
 		cancel()

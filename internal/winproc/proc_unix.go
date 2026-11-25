@@ -199,3 +199,7 @@ func (p *proc) close() error {
 	p.in, p.out, p.errS = nil, nil, nil
 	return nil
 }
+
+// consoleSupported reports whether a child can be attached to a terminal
+// here: every Unix has pseudo-terminals.
+func consoleSupported() bool { return true }

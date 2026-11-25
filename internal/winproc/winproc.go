@@ -56,6 +56,10 @@ type ConsoleOptions struct {
 	Cols, Rows int
 }
 
+// ConsoleSupported reports whether a child can be started on a terminal on
+// this platform: anywhere on Unix, and on Windows 10 1809 or later.
+func ConsoleSupported() bool { return consoleSupported() }
+
 // Process is a started child process.
 //
 // Read Stdout and Stderr while the process runs, never only after Wait:

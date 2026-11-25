@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tailpaw/internal/shellrun"
+	"tailpaw/internal/winproc"
 )
 
 // ID names a task. It is short, unique within its registry and usable as a
@@ -218,7 +219,7 @@ func (r *Registry) Start(spec Spec) (*Task, error) {
 	if spec.TTY != nil && (spec.Stdin) {
 		return nil, errors.New("tasks: a task on a terminal takes its input through the terminal, not through Stdin")
 	}
-	if spec.TTY != nil && !consoleSupported {
+	if spec.TTY != nil && !winproc.ConsoleSupported() {
 		return nil, errors.New("tasks: terminals are not supported on this platform")
 	}
 	spec.Env = append([]string(nil), spec.Env...)

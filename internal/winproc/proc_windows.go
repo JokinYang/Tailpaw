@@ -435,3 +435,7 @@ func setPseudoConsoleAttr(list *windows.ProcThreadAttributeList, hpc windows.Han
 	}
 	return nil
 }
+
+// consoleSupported reports whether a child can be attached to a terminal
+// here: Windows 10 1809 or later has the pseudoconsole API.
+func consoleSupported() bool { return conPTYAvailable() }

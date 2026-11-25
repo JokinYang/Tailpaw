@@ -20,7 +20,7 @@ import (
 func newLocalCmds(st *state) []*cobra.Command {
 	return []*cobra.Command{
 		newDevicesCmd(st), newDiscoverCmd(st), newAddCmd(st), newRemoveCmd(st), newInfoCmd(st), newPingCmd(st),
-		newExecCmd(st), newStartCmd(st), newTasksCmd(st), newOutputCmd(st), newKillCmd(st),
+		newExecCmd(st), newStartCmd(st), newTasksCmd(st), newOutputCmd(st), newWriteCmd(st), newKillCmd(st),
 		newLsCmd(st), newCatCmd(st), newPutCmd(st), newGetCmd(st), newForwardCmd(st), newSSHCmd(st), newMCPCmd(st),
 	}
 }
@@ -224,13 +224,17 @@ type reach struct {
 	Route      string `json:"route,omitempty"`
 	ReachError string `json:"reach_error,omitempty"`
 	ReachHint  string `json:"reach_hint,omitempty"`
+	// LocalKey is the fingerprint of this computer's key. A device shows
+	// it to its operator when asked to pair, who is to let the key in only
+	// if it is the one the person at the other computer sees.
+	LocalKey string `json:"local_key"`
 }
 
 // reachable tries to reach a device once, briefly: long enough to say how
 // it answers when it is up, and not as long as a tunnel's whole budget
 // when it is not.
 func (st *state) reachable(cmd *cobra.Command, c *client.Client, name string) reach {
-	r := reach{DeviceView: client.View(mustDevice(c, name))}
+	r := reach{DeviceView: client.View(mustDevice(c, name)), LocalKey: c.Fingerprint()}
 	ctx, cancel := context.WithTimeout(cmd.Context(), 8*time.Second)
 	defer cancel()
 	s, err := c.Connect(ctx, name, st.connect())
@@ -254,9 +258,9 @@ func mustDevice(c *client.Client, name string) registry.Device {
 // addLAN pairs with a device on this LAN.
 func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name string) (registry.Device, error) {
 	// This computer's key is what the device will show its operator; the
-	// person here compares the two before the key is approved there. A
-	// program reading --json has its own way to show it (tailpaw add
-	// prints nothing else then), so the lines are for a terminal only.
+	// person here compares the two before the key is approved there. The
+	// result says it in --json mode too (LocalKey), where the lines would
+	// not be one JSON object.
 	if !st.json {
 		fmt.Fprintf(st.opts.stdout(), "This computer's key: %s\n", c.Fingerprint())
 		fmt.Fprintf(st.opts.stdout(), "The device shows the same key when it is asked. Approve it there only if the two match.\n\n")

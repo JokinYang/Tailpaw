@@ -333,3 +333,52 @@ func newKillCmd(st *state) *cobra.Command {
 	cmd.Flags().StringVarP(&flag, "device", "d", "", "the device, when only the task is given as an argument")
 	return cmd
 }
+
+func newWriteCmd(st *state) *cobra.Command {
+	var (
+		flag       string
+		closeInput bool
+	)
+	cmd := &cobra.Command{
+		Use:   "write <device> <task>",
+		Short: "Send input to a task's stdin, or close the stdin",
+		Long: "Send what this tool reads on its standard input to the task's stdin: the task has to\n" +
+			"have been started with --stdin. `echo hi | tailpaw write dev <task>` feeds it a line.\n" +
+			"With --close nothing is sent and the stdin is closed instead, which releases a\n" +
+			"program that reads its input to the end.",
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			device, id, err := deviceAndTask(args, flag)
+			if err != nil {
+				return failCmd(st, err)
+			}
+			data, err := io.ReadAll(st.opts.stdin())
+			if err != nil {
+				return failCmd(st, err)
+			}
+			written := 0
+			err = st.withNamedDevice(cmd, []string{device}, "", func(_ *client.Client, s *client.Session) error {
+				if closeInput {
+					return s.TaskCloseInput(cmd.Context(), id)
+				}
+				var err error
+				written, err = s.TaskWrite(cmd.Context(), id, data)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			data = nil // no need to keep the input around
+			return failCmd(st, st.emit(map[string]any{"task_id": id, "written": written, "closed": closeInput}, func(w io.Writer) {
+				if closeInput {
+					fmt.Fprintf(w, "task %s: stdin closed\n", id)
+				} else {
+					fmt.Fprintf(w, "task %s: %d bytes written\n", id, written)
+				}
+			}))
+		},
+	}
+	cmd.Flags().StringVarP(&flag, "device", "d", "", "the device, when only the task is given as an argument")
+	cmd.Flags().BoolVar(&closeInput, "close", false, "close the task's stdin instead of writing to it")
+	return cmd
+}
