@@ -135,11 +135,22 @@ func TestDoctorLinux(t *testing.T) {
 				h.runner.will("ss -ltn").out = ""
 				h.runner.will("ss -lun").out = ""
 			},
-			want: []wantFinding{
-				{SeverityError, "The agent is not running", "systemd reports the unit inactive", "systemctl --user start tailpaw"},
-				{SeverityWarn, "Not every port is listening: TCP", "TCP 47474, TCP 47475", ""},
-				{SeverityWarn, "Not every port is listening: UDP", "UDP 47474, UDP 47475", ""},
+			want:    []wantFinding{{SeverityError, "The agent is not running", "systemd reports the unit inactive", "Start it: systemctl --user start tailpaw"}},
+			notWant: []string{"Not every port"},
+		},
+		{
+			// Nothing running is one fact: that its ports are not bound is
+			// not another finding. And a unit that is not enabled is not
+			// one to tell someone to start and be done.
+			name: "unit inactive, and disabled",
+			setup: func(h *harness) {
+				h.runner.willErr("systemctl --user is-enabled tailpaw", "disabled\n")
+				h.runner.willErr("systemctl --user is-active tailpaw", "inactive\n")
+				h.runner.will("ss -ltn").out = ""
+				h.runner.will("ss -lun").out = ""
 			},
+			want:    []wantFinding{{SeverityError, "The agent is not running", "systemd reports the unit inactive", "Start it now: \"/opt/tailpaw/tailpaw\" agent run. To have it start at login: tailpaw agent install"}},
+			notWant: []string{"Not every port", "Start it: systemctl"},
 		},
 		{
 			name: "unit failed",

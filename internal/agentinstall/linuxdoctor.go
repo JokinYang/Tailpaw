@@ -143,8 +143,15 @@ func (s *session) linuxRunningFindings() []Finding {
 	if strings.Contains(strings.ToLower(state), "failed") {
 		evidence += " Read why: " + s.journalCommand()
 	}
-	f := []Finding{s.notRunningFinding(evidence)}
-	return append(f, s.linuxPortsFindings(tcp, tcpKnown)...)
+	// Nothing is running, which the finding says; that its ports are not
+	// bound is the same fact, not another finding.
+	return []Finding{s.notRunningFinding(evidence, s.unitEnabled())}
+}
+
+// unitEnabled reports whether systemd starts the unit by itself.
+func (s *session) unitEnabled() bool {
+	_, err := s.query("systemctl", s.inst.opts.systemctlArgs("is-enabled", unitName)...)
+	return err == nil
 }
 
 // journalCommand is where systemd's log of the unit is read.

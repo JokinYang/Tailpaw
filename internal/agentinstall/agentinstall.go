@@ -556,6 +556,12 @@ func (o Options) ufwPorts() string {
 	return fmt.Sprintf("%d:%d", o.SSHPort, o.RelayPort)
 }
 
+// coversProfile reports whether the firewall rules this install makes
+// apply on networks of category: public, private or domain.
+func (o Options) coversProfile(category string) bool {
+	return profilesCover(strings.Split(o.FirewallProfile, ","), category)
+}
+
 // Install makes the agent start by itself and, on Windows, lets the LAN
 // reach it. The error is set only when something indispensable failed: the
 // autostart entry or the service. Firewall rules that could not be created
@@ -709,6 +715,9 @@ type session struct {
 	inst *Installer
 	ctx  context.Context
 	rep  Report
+	// nets is what the machine is connected to, asked of the system at
+	// most once per call.
+	nets *netInfo
 }
 
 func (i *Installer) session(ctx context.Context) *session {

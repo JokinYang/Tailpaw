@@ -167,9 +167,10 @@ func TestDoctorWindows(t *testing.T) {
 			extra: []InstallerOption{agentOn(runningAgent())}, want: allGood, notWant: unwanted,
 		},
 		{
-			name:  "public network with private rules",
-			setup: func(h *harness) { h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\n" },
-			want:  []wantFinding{{SeverityWarn, "set to Public", "WLAN", "--firewall-profile any"}},
+			name:    "public network with private rules",
+			setup:   func(h *harness) { h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\n" },
+			want:    []wantFinding{{SeverityError, "keeps the LAN out", "on public ones (WLAN)", "--firewall-profile any"}},
+			notWant: []string{"lets the LAN reach", "set to Public"},
 		},
 		{
 			name: "public network the rules cover",
@@ -183,6 +184,59 @@ func TestDoctorWindows(t *testing.T) {
 			notWant: []string{"Public"},
 		},
 		{
+			// The M6 machine as it was: rules Windows made when its
+			// prompt was answered Allow access, private and public and
+			// for any port, on a machine whose networks are Public. They
+			// differ from what an install makes by default, and they are
+			// what that machine needs: replacing them, as the finding used
+			// to advise, is what would keep the LAN out.
+			name: "rules wider than the setting, on the network they cover",
+			setup: func(h *harness) {
+				h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\nMihomo|Public|Internet\r\nTailscale|Private|NoTraffic\r\n"
+				h.runner.will(winNetshShow).out = zhRules(
+					zhRule("tailpaw", "是", "入", "专用,公用", "TCP", "任何", winTestExe, "允许"),
+					zhRule("tailpaw", "是", "入", "专用,公用", "UDP", "任何", winTestExe, "允许"))
+			},
+			want:    []wantFinding{{SeverityOK, "lets the LAN reach Tailpaw", "on private,public networks", ""}},
+			notWant: []string{"differ", "keeps the LAN out"},
+		},
+		{
+			// Rules for private and public networks, asked for with any,
+			// on a network that is private: they cover it.
+			name: "rules wider than the network needs",
+			setup: func(h *harness) {
+				h.runner.will(winNetshShow).out = zhRules(
+					zhRule("Tailpaw", "是", "入", "专用,公用", "TCP", "47474-47475", winTestExe, "允许"),
+					zhRule("Tailpaw", "是", "入", "专用,公用", "UDP", "47474-47475", winTestExe, "允许"))
+			},
+			want: []wantFinding{{SeverityOK, "lets the LAN reach Tailpaw", "", ""}},
+		},
+		{
+			// One protocol's rule covering the network used to pass for
+			// both, and leave discovery unreachable without a word.
+			name: "one protocol leaves out the network",
+			setup: func(h *harness) {
+				h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\n"
+				h.runner.will(winNetshShow).out = zhRules(
+					zhRule("Tailpaw", "是", "入", "域,专用,公用", "TCP", "47474-47475", winTestExe, "允许"),
+					zhRule("Tailpaw", "是", "入", "域,专用", "UDP", "47474-47475", winTestExe, "允许"))
+			},
+			want:    []wantFinding{{SeverityError, "keeps the LAN out", "UDP rule applies to domain,private networks", "--firewall-profile any"}},
+			notWant: []string{"TCP rule applies"},
+		},
+		{
+			name: "networks could not be read",
+			setup: func(h *harness) {
+				h.runner.willErr(winNetProfiles, "powershell is not available\r\n")
+				h.runner.will(winNetshShow).out = zhRules(
+					zhRule("Tailpaw", "是", "入", "专用,公用", "TCP", "47474-47475", winTestExe, "允许"),
+					zhRule("Tailpaw", "是", "入", "专用,公用", "UDP", "47474-47475", winTestExe, "允许"))
+			},
+			want: []wantFinding{{SeverityWarn, "differ from this install's settings",
+				"applies to private,public networks, this install is set to private,domain", ""}},
+			notWant: []string{"keeps the LAN out", "this machine is on"},
+		},
+		{
 			name: "public adapter that carries nothing",
 			setup: func(h *harness) {
 				h.runner.will(winNetProfiles).out = "vEthernet (WSL)|Public|NoTraffic\r\nWLAN|Private|Internet\r\n"
@@ -190,9 +244,25 @@ func TestDoctorWindows(t *testing.T) {
 			notWant: []string{"Public"},
 		},
 		{
-			name:  "bare categories still read",
-			setup: func(h *harness) { h.runner.will(winNetProfiles).out = "Public\r\nPrivate\r\n" },
-			want:  []wantFinding{{SeverityWarn, "set to Public", "", ""}},
+			// A private LAN with a public adapter that carries traffic, as
+			// with a proxy's TUN or a VPN. Windows holds a rule to the
+			// network the traffic came in on, so the LAN gets in through
+			// the private one. This used to be an error, worded as the
+			// machine being on public networks (Mihomo).
+			name: "a private LAN with a public adapter beside it",
+			setup: func(h *harness) {
+				h.runner.will(winNetProfiles).out = "以太网|Private|Internet\r\nMihomo|Public|Internet\r\n"
+			},
+			want:    []wantFinding{{SeverityWarn, "lets the LAN in through some of this machine's networks only", "through 以太网 get in, and devices coming through Mihomo are kept out", "--firewall-profile any"}},
+			notWant: []string{"keeps the LAN out", "lets the LAN reach"},
+		},
+		{
+			// Two kinds of network and neither named: the rules apply on
+			// the private ones, and the finding says so by kind.
+			name:    "bare categories still read",
+			setup:   func(h *harness) { h.runner.will(winNetProfiles).out = "Public\r\nPrivate\r\n" },
+			want:    []wantFinding{{SeverityWarn, "lets the LAN in through some of this machine's networks only", "through private networks get in, and devices coming through public networks are kept out", "--firewall-profile any"}},
+			notWant: []string{"keeps the LAN out", "through  "},
 		},
 		{
 			name:    "no rules",
@@ -201,9 +271,21 @@ func TestDoctorWindows(t *testing.T) {
 			notWant: []string{"lets the LAN reach"},
 		},
 		{
+			// The command a finding names is the one that works on this
+			// machine: with the default profile it would make rules that
+			// the Public network leaves alone.
+			name: "no rules on a public network",
+			setup: func(h *harness) {
+				h.runner.willErr(winNetshShow, noRulesZh)
+				h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\n"
+			},
+			want:    []wantFinding{{SeverityError, "No firewall rules for Tailpaw", "", "tailpaw agent install --firewall-profile any"}},
+			notWant: []string{"Run \"tailpaw agent install\" as"},
+		},
+		{
 			name:    "no rules on an English Windows",
 			setup:   func(h *harness) { h.runner.willErr(winNetshShow, noRulesEn) },
-			want:    []wantFinding{{SeverityError, "No firewall rules for Tailpaw", "", ""}},
+			want:    []wantFinding{{SeverityError, "No firewall rules for Tailpaw", "", "Run \"tailpaw agent install\" as administrator"}},
 			notWant: []string{"Could not read"},
 		},
 		{
@@ -215,16 +297,38 @@ func TestDoctorWindows(t *testing.T) {
 			notWant: []string{"No firewall rules"},
 		},
 		{
+			// Nothing running is one fact; that its ports are not bound is
+			// not another finding, and "stop any other copy" is no advice.
 			name: "port not listening",
 			setup: func(h *harness) {
 				h.runner.will(winNetstatTCP).out = netstatSilent
 				h.runner.will(winNetstatUDP).out = ""
 			},
+			want:    []wantFinding{{SeverityError, "The agent is not running", "Nothing listens on TCP 47474", "Sign out and in again, or start it now"}},
+			notWant: []string{"Not every port"},
+		},
+		{
+			// With nothing set up to start it, signing out and in again
+			// starts nothing.
+			name:  "not running, and nothing starts it",
+			setup: func(h *harness) { delete(h.runKey.values, "Tailpaw"); h.runner.will(winNetstatTCP).out = netstatSilent },
 			want: []wantFinding{
-				{SeverityError, "The agent is not running", "Nothing listens on TCP 47474", "agent run"},
-				{SeverityWarn, "Not every port is listening: TCP", "TCP 47474, TCP 47475", ""},
-				{SeverityWarn, "Not every port is listening: UDP", "UDP 47474, UDP 47475", ""},
+				{SeverityError, "The agent is not running", "Nothing listens on TCP 47474", "Start it now: \"C:\\Program Files\\Tailpaw\\tailpaw.exe\" agent run. To have it start at sign-in: tailpaw agent install"},
 			},
+			notWant: []string{"Sign out", "Not every port"},
+		},
+		{
+			name: "not running on a public network, and nothing starts it",
+			setup: func(h *harness) {
+				delete(h.runKey.values, "Tailpaw")
+				h.runner.will(winNetstatTCP).out = netstatSilent
+				h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\n"
+			},
+			want: []wantFinding{
+				{SeverityError, "Tailpaw does not start at login", "", "tailpaw agent install --firewall-profile any"},
+				{SeverityError, "The agent is not running", "", "To have it start at sign-in: tailpaw agent install --firewall-profile any"},
+			},
+			notWant: []string{"Sign out"},
 		},
 		{
 			name: "ports bound but nobody answers",
@@ -282,14 +386,16 @@ func TestDoctorWindows(t *testing.T) {
 			notWant: []string{"lets the LAN reach"},
 		},
 		{
-			name: "rules for other networks than configured",
+			// Rules for Public networks only, on a machine whose network
+			// is Private: they leave out the one network it is on.
+			name: "rules for other networks than the machine is on",
 			setup: func(h *harness) {
 				h.runner.will(winNetshShow).out = zhRules(
 					zhRule("Tailpaw", "是", "入", "公用", "TCP", "47474-47475", winTestExe, "允许"),
 					zhRule("Tailpaw", "是", "入", "公用", "UDP", "47474-47475", winTestExe, "允许"))
 			},
-			want:    []wantFinding{{SeverityWarn, "differ from this install's settings", "applies to public networks", ""}},
-			notWant: []string{"keeps the LAN out"},
+			want:    []wantFinding{{SeverityError, "keeps the LAN out", "on private ones (WLAN)", "--firewall-profile any"}},
+			notWant: []string{"lets the LAN reach"},
 		},
 		{
 			name: "service mode, running",
@@ -316,7 +422,7 @@ func TestDoctorWindows(t *testing.T) {
 			setup: func(h *harness) {
 				delete(h.runKey.values, "Tailpaw")
 			},
-			want: []wantFinding{{SeverityError, "The Tailpaw service is not registered", "", "tailpaw agent install as administrator"}},
+			want: []wantFinding{{SeverityError, "The Tailpaw service is not registered", "", "tailpaw agent install --mode service as administrator"}},
 		},
 		{
 			name: "both autostart and service",
@@ -452,33 +558,129 @@ func TestParseNetProfiles(t *testing.T) {
 	}
 }
 
+// TestRuleProblems feeds ruleProblems the rules of a machine whose networks
+// could be read, and of one whose could not.
 func TestRuleProblems(t *testing.T) {
 	o := Options{SSHPort: 47474, RelayPort: 47475, FirewallProfile: FirewallPrivate, Exe: winTestExe}
 	pair := func(tcp, udp fwRule) []fwRule { return []fwRule{tcp, udp} }
 	good := func(proto string) fwRule {
 		return fwRule{Name: "Tailpaw", Enabled: true, Direction: "in", Profiles: []string{"domain", "private"}, Protocol: proto, LocalPort: "47474-47475", Action: "allow", Program: winTestExe}
 	}
+	// onPublic is a machine on a Public network; unknown is one whose
+	// networks could not be read, where the install's setting stands in.
+	onPublic := firewallNeed{profile: FirewallPrivate, kinds: []netKind{{category: "public", connections: []string{"WLAN"}}}}
+	unknown := firewallNeed{profile: FirewallPrivate}
+	// A private LAN with a public adapter as well, as with a proxy's or a
+	// VPN's: Windows holds the rules to the network the traffic came in
+	// on, so the LAN gets in through the private one.
+	mixed := firewallNeed{profile: FirewallPrivate, kinds: []netKind{
+		{category: "private", connections: []string{"以太网"}}, {category: "public", connections: []string{"Mihomo"}},
+	}}
+	publicOnly := func(proto string) fwRule { r := good(proto); r.Profiles = []string{"public"}; return r }
 	cases := []struct {
-		name    string
-		rules   []fwRule
-		blocked bool
-		problem string
+		name     string
+		rules    []fwRule
+		need     firewallNeed
+		blocked  bool
+		networks bool
+		problem  string
+		// letIn and leftOut are the connections the LAN gets in through and
+		// is kept out through, when the rules do both.
+		letIn, leftOut string
 	}{
-		{"the pair", pair(good("TCP"), good("UDP")), false, ""},
-		{"a wider range", pair(func() fwRule { r := good("TCP"); r.LocalPort = "47400-47500"; return r }(), good("UDP")), false, ""},
-		{"a list", pair(func() fwRule { r := good("TCP"); r.LocalPort = "47474,47475"; return r }(), good("UDP")), false, ""},
-		{"tcp missing", []fwRule{good("UDP")}, true, "there is no TCP rule"},
-		{"disabled", pair(func() fwRule { r := good("TCP"); r.Enabled = false; return r }(), good("UDP")), true, "TCP rule is disabled"},
-		{"other ports", pair(func() fwRule { r := good("TCP"); r.LocalPort = "47474"; return r }(), good("UDP")), true, "TCP rule covers ports 47474, the agent uses 47474-47475"},
-		{"other copy", pair(func() fwRule { r := good("TCP"); r.Program = `D:\old\tailpaw.exe`; return r }(), good("UDP")), true, "TCP rule is for another copy, D:\\old\\tailpaw.exe"},
-		{"not scoped to a program is fine", pair(func() fwRule { r := good("TCP"); r.Program = "any"; return r }(), good("UDP")), false, ""},
-		{"other networks only", pair(func() fwRule { r := good("TCP"); r.Profiles = []string{"public"}; return r }(), good("UDP")), false, "applies to public networks"},
+		{"the pair", pair(good("TCP"), good("UDP")), unknown, false, false, "", "", ""},
+		{"a wider range", pair(func() fwRule { r := good("TCP"); r.LocalPort = "47400-47500"; return r }(), good("UDP")), unknown, false, false, "", "", ""},
+		{"a list", pair(func() fwRule { r := good("TCP"); r.LocalPort = "47474,47475"; return r }(), good("UDP")), unknown, false, false, "", "", ""},
+		{"tcp missing", []fwRule{good("UDP")}, unknown, true, false, "there is no TCP rule", "", ""},
+		{"disabled", pair(func() fwRule { r := good("TCP"); r.Enabled = false; return r }(), good("UDP")), unknown, true, false, "TCP rule is disabled", "", ""},
+		{"other ports", pair(func() fwRule { r := good("TCP"); r.LocalPort = "47474"; return r }(), good("UDP")), unknown, true, false, "TCP rule covers ports 47474, the agent uses 47474-47475", "", ""},
+		{"other copy", pair(func() fwRule { r := good("TCP"); r.Program = `D:\old\tailpaw.exe`; return r }(), good("UDP")), unknown, true, false, "TCP rule is for another copy, D:\\old\\tailpaw.exe", "", ""},
+		{"not scoped to a program is fine", pair(func() fwRule { r := good("TCP"); r.Program = "any"; return r }(), good("UDP")), unknown, false, false, "", "", ""},
+		// Without the networks, rules that differ from the setting are
+		// only said to differ: whether they keep the LAN out is not known.
+		{"other networks than the setting, networks unknown", pair(otherNetworks("TCP"), otherNetworks("UDP")), unknown, false, true,
+			"applies to private,public networks, this install is set to private,domain", "", ""},
+		{"mixed faults, networks unknown", pair(func() fwRule { r := good("TCP"); r.Enabled = false; return r }(), otherNetworks("UDP")), unknown, true, false,
+			"UDP rule applies to private,public networks", "", ""},
+		// With them, the rules are held to the machine.
+		{"the pair, on a public network", pair(good("TCP"), good("UDP")), onPublic, true, true,
+			"TCP rule applies to domain,private networks, but this machine is on public ones (WLAN)", "", ""},
+		{"the pair, only udp lacking", pair(func() fwRule { r := good("TCP"); r.Profiles = []string{"any"}; return r }(), good("UDP")), onPublic, true, true, "UDP rule applies to domain,private networks", "", ""},
+		{"wider than the setting, on the network they cover", pair(otherNetworks("TCP"), otherNetworks("UDP")), onPublic, false, false, "", "", ""},
+		// A stale rule beside a good one is named, and keeps nothing out.
+		{"a disabled rule beside a good one", []fwRule{func() fwRule { r := otherNetworks("TCP"); r.Enabled = false; return r }(), otherNetworks("UDP"), otherNetworks("TCP")}, onPublic, false, false, "TCP rule is disabled", "", ""},
+		{"a rule for another copy beside a good one", []fwRule{otherNetworks("TCP"), otherNetworks("UDP"), func() fwRule { r := otherNetworks("TCP"); r.Program = `D:\old\tailpaw.exe`; return r }()}, onPublic, false, false, "TCP rule is for another copy", "", ""},
+		// The default pair on a private LAN with a public adapter: the LAN
+		// gets in through the private one. This used to be an error, worded
+		// as the machine being on public networks (Mihomo).
+		{"the default pair, a private LAN and a public adapter", pair(good("TCP"), good("UDP")), mixed, false, false, "", "以太网", "Mihomo"},
+		{"for public networks only, a private LAN and a public adapter", pair(publicOnly("TCP"), publicOnly("UDP")), mixed, false, false, "", "Mihomo", "以太网"},
+		// Each protocol lets traffic in on a network of its own: no network
+		// has both, so nothing gets in, and the rules say which is where.
+		{"let in on one network by TCP only", pair(good("TCP"), publicOnly("UDP")), mixed, true, true, "UDP rule does not apply on private networks (以太网)", "", ""},
+		{"every network let in", pair(otherNetworks("TCP"), otherNetworks("UDP")), mixed, false, false, "", "", ""},
 	}
 	for _, tc := range cases {
-		problems, blocked := ruleProblems(tc.rules, o)
-		if blocked != tc.blocked || (tc.problem == "") != (len(problems) == 0) || (tc.problem != "" && !strings.Contains(strings.Join(problems, "; "), tc.problem)) {
-			t.Errorf("%s: problems = %q, blocked = %v; want %q, %v", tc.name, problems, blocked, tc.problem, tc.blocked)
+		st := ruleProblems(tc.rules, o, tc.need)
+		problems, blocked, networksOnly := st.problems, st.blocked, st.networksOnly
+		if blocked != tc.blocked || networksOnly != tc.networks || (tc.problem == "") != (len(problems) == 0) || (tc.problem != "" && !strings.Contains(strings.Join(problems, "; "), tc.problem)) {
+			t.Errorf("%s: problems = %q, blocked = %v, networksOnly = %v; want %q, %v, %v", tc.name, problems, blocked, networksOnly, tc.problem, tc.blocked, tc.networks)
 		}
+		if letIn, leftOut := strings.Join(st.letIn, ","), strings.Join(st.partial, ","); letIn != tc.letIn || leftOut != tc.leftOut {
+			t.Errorf("%s: let in through %q and kept out through %q; want %q and %q", tc.name, letIn, leftOut, tc.letIn, tc.leftOut)
+		}
+	}
+}
+
+// otherNetworks is a healthy rule for proto that applies to Private and
+// Public networks: not what the default install makes, and what a machine on
+// a Public network needs.
+func otherNetworks(proto string) fwRule {
+	return fwRule{Name: "Tailpaw", Enabled: true, Direction: "in", Profiles: []string{"private", "public"}, Protocol: proto, LocalPort: "47474-47475", Action: "allow", Program: winTestExe}
+}
+
+// TestFirewallNeed checks what the rules are held to: the networks the
+// machine is on when PowerShell said which, and the install's setting
+// otherwise.
+func TestFirewallNeed(t *testing.T) {
+	ask := func(script func(h *harness)) firewallNeed {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe})
+		script(h)
+		return in.session(context.Background()).firewallNeed()
+	}
+	need := ask(func(h *harness) {
+		h.runner.will(winNetProfiles).out = "WLAN|Public|Internet\r\nMihomo|Public|Internet\r\nTailscale|Private|NoTraffic\r\n"
+	})
+	if want := "public"; need.categories() != want {
+		t.Errorf("categories = %q, want %q: the adapter that carries nothing says nothing", need.categories(), want)
+	}
+	if got := strings.Join(need.names("public"), " "); got != "WLAN Mihomo" {
+		t.Errorf("public connections = %q", got)
+	}
+	need = ask(func(h *harness) {
+		h.runner.will(winNetProfiles).out = "以太网|DomainAuthenticated|Internet\r\nWLAN|Public|LocalNetwork\r\n"
+	})
+	if want := "domain,public"; need.categories() != want {
+		t.Errorf("categories = %q, want %q", need.categories(), want)
+	}
+	if got := need.networkFault("TCP rule", []string{"private"}); !strings.Contains(got, "on domain,public ones (以太网, WLAN)") {
+		t.Errorf("network fault = %q", got)
+	}
+	for _, tc := range []struct {
+		name   string
+		script func(h *harness)
+	}{
+		{"powershell did not run", func(h *harness) { h.runner.willErr(winNetProfiles, "") }},
+		{"nothing connected", func(h *harness) { h.runner.will(winNetProfiles).out = "vEthernet (WSL)|Public|NoTraffic\r\n" }},
+		{"no networks", func(h *harness) { h.runner.will(winNetProfiles).out = "\r\n" }},
+	} {
+		if need := ask(tc.script); len(need.kinds) != 0 || need.profile != FirewallPrivate {
+			t.Errorf("%s: need = %+v, want the install's setting to stand in", tc.name, need)
+		}
+	}
+	unknown := firewallNeed{profile: FirewallPrivate}
+	if got := unknown.networkFault("TCP rule", []string{"public"}); !strings.Contains(got, "this install is set to private,domain") {
+		t.Errorf("network fault without the networks = %q", got)
 	}
 }
 

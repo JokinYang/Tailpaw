@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -31,9 +32,156 @@ type firewallState struct {
 	problems []string
 	// blocked says the rules, as they are, keep the agent's traffic out.
 	blocked bool
+	// networksOnly says that every problem is about the networks the rules
+	// apply to, on a machine whose networks are known: the rules are right
+	// in every other respect, and the networks they leave out are what
+	// keeps the LAN out.
+	networksOnly bool
+	// letIn and partial are the connections the rules let the LAN in
+	// through and those they leave out, when they do both: the machine is
+	// on networks of more than one kind, and the rules apply on some.
+	letIn, partial []string
 	// unreadable is why the rules could not be read, when they could not.
 	// No rules at all is not that: it is an empty rules list.
 	unreadable string
+}
+
+// netInfo is what the machine is connected to, as far as one call could
+// tell.
+type netInfo struct {
+	// active is the connections that carry traffic.
+	active []netProfile
+	// known is false when PowerShell did not say which networks there are.
+	// Nothing is concluded about networks then.
+	known bool
+}
+
+// networks asks PowerShell, once per call, which networks this machine is
+// on.
+func (s *session) networks() netInfo {
+	if s.nets == nil {
+		out, err := s.query(powershell, networkProfileArgs()...)
+		active := activeNetProfiles(out)
+		s.nets = &netInfo{active: active, known: err == nil && len(active) > 0}
+	}
+	return *s.nets
+}
+
+// public names the connections Windows applies its Public profile to.
+func (n netInfo) public() []string {
+	var out []string
+	for _, p := range n.active {
+		if firewallCategory(p.category) == "public" {
+			out = append(out, p.alias)
+		}
+	}
+	return out
+}
+
+// firewallCategory puts a network's category as PowerShell spells it in the
+// firewall's own terms: domain, private or public.
+func firewallCategory(category string) string {
+	switch strings.ToLower(category) {
+	case "public":
+		return "public"
+	case "domainauthenticated", "domain":
+		return "domain"
+	}
+	return "private"
+}
+
+// netKind is one kind of network the machine is on.
+type netKind struct {
+	category    string // domain, private or public
+	connections []string
+}
+
+// firewallNeed is what the firewall rules have to let the LAN in on: the
+// networks this machine is on, when they could be read, and otherwise the
+// networks this install is set to. Rules for Private and Domain networks do
+// nothing on a Public one, so what a machine is on is what its rules are
+// held to; an install's setting only stands in for it.
+type firewallNeed struct {
+	kinds []netKind
+	// profile is what the rules are held to when kinds is empty.
+	profile string
+}
+
+// firewallNeed is what the rules named Tailpaw have to let in on this
+// machine.
+func (s *session) firewallNeed() firewallNeed {
+	need := firewallNeed{profile: s.inst.opts.FirewallProfile}
+	n := s.networks()
+	if !n.known {
+		return need
+	}
+	for _, p := range n.active {
+		category := firewallCategory(p.category)
+		i := 0
+		for i < len(need.kinds) && need.kinds[i].category != category {
+			i++
+		}
+		if i == len(need.kinds) {
+			need.kinds = append(need.kinds, netKind{category: category})
+		}
+		if p.alias != "" && !contains(need.kinds[i].connections, p.alias) {
+			need.kinds[i].connections = append(need.kinds[i].connections, p.alias)
+		}
+	}
+	return need
+}
+
+// categories lists the networks the rules have to apply on, as one list for
+// profilesCover.
+func (n firewallNeed) categories() string {
+	if len(n.kinds) == 0 {
+		return n.profile
+	}
+	var out []string
+	for _, k := range n.kinds {
+		out = append(out, k.category)
+	}
+	return strings.Join(out, ",")
+}
+
+// names the connections of the given categories.
+func (n firewallNeed) names(categories ...string) []string {
+	var out []string
+	for _, k := range n.kinds {
+		if contains(categories, k.category) {
+			out = append(out, k.connections...)
+		}
+	}
+	return out
+}
+
+// networkFault says why a rule's networks keep the agent's traffic out.
+func (n firewallNeed) networkFault(label string, profiles []string) string {
+	applies := strings.Join(profiles, ",")
+	if len(n.kinds) == 0 {
+		return fmt.Sprintf("%s applies to %s networks, this install is set to %s", label, applies, n.profile)
+	}
+	var missing []string
+	for _, k := range n.kinds {
+		if !contains(profiles, k.category) {
+			missing = append(missing, k.category)
+		}
+	}
+	fault := fmt.Sprintf("%s applies to %s networks, but this machine is on %s ones", label, applies, strings.Join(missing, ","))
+	if where := n.names(missing...); len(where) > 0 {
+		fault += " (" + strings.Join(where, ", ") + ")"
+	}
+	return fault
+}
+
+// profileWords names a firewall profile's networks for a person: "Private
+// and Domain".
+func profileWords(profile string) string {
+	parts := strings.Split(profile, ",")
+	for i, p := range parts {
+		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+	}
+	return strings.Join(parts, " and ")
 }
 
 var errNetshUnreadable = errors.New("netsh output in a language this program does not read")
@@ -77,19 +225,33 @@ func (s *session) doctorWindows() ([]Finding, error) {
 	f = append(f, s.windowsStartFindings()...)
 	f = append(f, s.windowsRunningFindings()...)
 	f = append(f, s.windowsFirewallFindings()...)
-	if n := s.windowsNetworkFinding(); n != nil {
-		f = append(f, *n)
-	}
 	return f, nil
+}
+
+// startsByItself reports whether something is set up to start the agent,
+// and whether it starts this very tailpaw: the service in service mode, the
+// Run entry otherwise. Nothing is concluded from what could not be read.
+func (s *session) startsByItself() bool {
+	o := s.inst.opts
+	if o.Mode == ModeService {
+		svc, err := s.inst.serviceStatus(s.ctx)
+		return err == nil && svc.Exists
+	}
+	value, exists, err := s.autostartValue()
+	if err != nil || !exists {
+		return false
+	}
+	started := exeOfCommandLine(value)
+	return started == "" || samePath("windows", started, o.Exe)
 }
 
 // windowsStartFindings is about what starts the agent: the Run value or
 // the service, whichever mode was asked about, and having both.
 func (s *session) windowsStartFindings() []Finding {
 	o := s.inst.opts
-	fix := "tailpaw agent install"
+	fix := s.installCommand()
 	if o.Mode == ModeService {
-		fix = "tailpaw agent install as administrator (service mode)"
+		fix += " as administrator"
 	}
 	value, exists, valueErr := s.autostartValue()
 	svc, svcErr := s.inst.serviceStatus(s.ctx)
@@ -141,8 +303,14 @@ func (s *session) windowsStartFindings() []Finding {
 func (s *session) windowsRunningFindings() []Finding {
 	o := s.inst.opts
 	tcp, tcpKnown := s.listeningPorts("tcp")
-	udp, udpKnown := s.listeningPorts("udp")
 	st, reachable := s.agentStatus()
+	// The ports findings are for an agent that is there: with none running,
+	// that nothing is bound is the same fact as that it is not running, not
+	// another finding.
+	ports := func(want []int) []Finding {
+		udp, udpKnown := s.listeningPorts("udp")
+		return append(portsFindings("TCP", tcp, tcpKnown, want), portsFindings("UDP", udp, udpKnown, o.portList())...)
+	}
 	var f []Finding
 	tcpWant := o.portList()
 	switch {
@@ -154,15 +322,16 @@ func (s *session) windowsRunningFindings() []Finding {
 				"Start the agent on port "+strconv.Itoa(o.SSHPort)+", or install again with the port it uses."))
 			tcpWant = replacePort(tcpWant, o.SSHPort, port)
 		}
+		f = append(f, ports(tcpWant)...)
 	case tcpKnown && tcp[o.SSHPort]:
 		f = append(f, unreachableFinding(s.dataDir(), o.SSHPort))
+		f = append(f, ports(tcpWant)...)
 	case tcpKnown:
-		f = append(f, s.notRunningFinding(fmt.Sprintf("Nothing listens on TCP %d, the port of direct SSH.", o.SSHPort)))
+		f = append(f, s.notRunningFinding(fmt.Sprintf("Nothing listens on TCP %d, the port of direct SSH.", o.SSHPort), s.startsByItself()))
 	default:
 		f = append(f, warnf("Could not list the listening ports", "netstat did not answer, so nothing here says whether the agent is running.", "Run \"netstat -ano -p tcp\" by hand."))
+		f = append(f, ports(tcpWant)...)
 	}
-	f = append(f, portsFindings("TCP", tcp, tcpKnown, tcpWant)...)
-	f = append(f, portsFindings("UDP", udp, udpKnown, o.portList())...)
 	return f
 }
 
@@ -191,10 +360,14 @@ func (s *session) listeningPorts(proto string) (map[int]bool, bool) {
 }
 
 // windowsFirewallFindings is about the rules named Tailpaw, and about the
-// ones Windows created behind the user's back.
+// ones Windows created behind the user's back. The rules are judged by the
+// networks this machine is on, not by this install's settings: a rule that
+// covers every network the device is on lets the LAN in, whatever an
+// install would have made instead.
 func (s *session) windowsFirewallFindings() []Finding {
 	o := s.inst.opts
-	st := s.readFirewall()
+	st := s.readFirewallHeldTo(s.firewallNeed())
+	install := "Run \"" + s.installCommand() + "\" as administrator"
 	var f []Finding
 	switch {
 	case st.unreadable != "":
@@ -203,16 +376,27 @@ func (s *session) windowsFirewallFindings() []Finding {
 	case len(st.rules) == 0:
 		f = append(f, errf("No firewall rules for "+Name,
 			"Without rules, Windows asks the first time the agent listens on a network whether tailpaw.exe may be reached. Choosing Cancel makes Windows create rules that block the program, and nothing on the LAN can reach this device afterwards.",
-			"Run \"tailpaw agent install\" as administrator once. If Windows asks before that, choose Allow access."))
-	case len(st.problems) == 0:
+			install+" once. If Windows asks before that, choose Allow access."))
+	case len(st.problems) == 0 && len(st.partial) == 0:
 		f = append(f, okf("Windows Firewall lets the LAN reach "+Name,
 			fmt.Sprintf("Rules named %s let TCP and UDP %s in, from the local subnet, on %s networks.", Name, o.ports(), ruleProfiles(st.rules))))
+	case st.blocked && st.networksOnly:
+		f = append(f, errf("Windows Firewall keeps the LAN out",
+			"On the networks this machine is on right now, the rules do not apply: "+strings.Join(st.problems, "; ")+".", networkFix))
 	case st.blocked:
 		f = append(f, errf("Windows Firewall keeps the LAN out", strings.Join(st.problems, "; ")+".",
-			"Run \"tailpaw agent install\" as administrator: it replaces the rules named "+Name+"."))
+			install+": it replaces the rules named "+Name+"."))
+	case len(st.problems) == 0:
+		// In through the ones the rules apply on, and kept out through the
+		// others: that is how it is on a private LAN with a public
+		// virtual adapter as well.
+		f = append(f, warnf("Windows Firewall lets the LAN in through some of this machine's networks only",
+			fmt.Sprintf("Rules named %s apply to %s networks: devices reaching this computer through %s get in, and devices coming through %s are kept out.",
+				Name, ruleProfiles(st.rules), strings.Join(st.letIn, ", "), strings.Join(st.partial, ", ")),
+			networkFix))
 	default:
 		f = append(f, warnf("The firewall rules differ from this install's settings", strings.Join(st.problems, "; ")+".",
-			"Run \"tailpaw agent install\" as administrator to replace them."))
+			install+" to replace them."))
 	}
 	if blocking := s.windowsBlockingFinding(); blocking != nil {
 		f = append(f, *blocking)
@@ -221,8 +405,15 @@ func (s *session) windowsFirewallFindings() []Finding {
 }
 
 // readFirewall asks netsh about the rules named Tailpaw and says what is
-// wrong with them.
+// wrong with them. It asks nothing else: the rules are held to the networks
+// this install is set to, which is all that can be told without asking what
+// the machine is connected to.
 func (s *session) readFirewall() firewallState {
+	return s.readFirewallHeldTo(firewallNeed{profile: s.inst.opts.FirewallProfile})
+}
+
+// readFirewallHeldTo is readFirewall with the rules held to need.
+func (s *session) readFirewallHeldTo(need firewallNeed) firewallState {
 	out, err := s.query(netsh, firewallShowArgs...)
 	rules, perr := parseNetshRules(out)
 	if perr != nil {
@@ -238,8 +429,7 @@ func (s *session) readFirewall() firewallState {
 		}
 		return firewallState{unreadable: why}
 	}
-	problems, blocked := ruleProblems(rules, s.inst.opts)
-	return firewallState{rules: rules, problems: problems, blocked: blocked}
+	return ruleProblems(rules, s.inst.opts, need)
 }
 
 // isNoRulesMatch is netsh saying that nothing matched, in either language.
@@ -248,46 +438,139 @@ func isNoRulesMatch(out string) bool {
 	return strings.Contains(out, "no rules match") || strings.Contains(out, "没有与指定标准相匹配的规则")
 }
 
-// ruleProblems says whether the rules let the agent's traffic in from the
-// local subnet, and lists what keeps it out, one item per rule at fault.
-func ruleProblems(rules []fwRule, o Options) (problems []string, blocked bool) {
+// ruleProblems says whether the rules let the agent's traffic in on the
+// networks the machine is on, and lists what keeps it out, one item per
+// rule at fault.
+//
+// Windows holds a rule to the network the traffic came in on, one at a
+// time. So a rule that applies on some of this machine's networks does
+// its part: devices reaching the machine through the others are kept out,
+// which is said as networks left out, not as the whole LAN kept out. That
+// is how it is on a machine on a private LAN with a public virtual
+// adapter as well, a proxy's or a VPN's: the LAN gets in all the same.
+// Only when no network the machine is on is let in is the LAN out.
+func ruleProblems(rules []fwRule, o Options, need firewallNeed) firewallState {
+	st := firewallState{rules: rules}
+	want := strings.Split(need.categories(), ",") // the networks the machine is on, one at a time
+	if len(need.kinds) == 0 {
+		want = nil // not known: the rules are held to the install's setting as a whole
+	}
+	covered := make([]bool, len(want)) // whether both protocols have a rule that applies on the network
+	// lacking says, per network, the protocols no rule of which applies
+	// there and that did not say so itself.
+	lacking := make([][]string, len(want))
+	first, allAboutNetworks := true, true
 	for _, protocol := range []string{"TCP", "UDP"} {
-		allowed, seen, onlyProfile := false, false, true
+		allows := make([]bool, len(want)) // whether a rule of this protocol applies on the network
+		seen, said, aboutNetworks := false, false, true
 		for _, r := range rules {
 			if !strings.EqualFold(r.Protocol, protocol) || r.Direction != "in" {
 				continue
 			}
 			seen = true
-			label := protocol + " rule"
-			var fault string
-			switch {
-			case !r.Enabled:
-				fault = label + " is disabled"
-			case r.Action == "block":
-				fault = label + " blocks the program"
-			case r.Program != "" && r.Program != "any" && !samePath("windows", r.Program, o.Exe):
-				fault = fmt.Sprintf("%s is for another copy, %s", label, r.Program)
-			case !portCovers(r.LocalPort, o.portList()...):
-				fault = fmt.Sprintf("%s covers ports %s, the agent uses %s", label, r.LocalPort, o.ports())
-			case !profilesCover(r.Profiles, o.FirewallProfile):
-				fault = fmt.Sprintf("%s applies to %s networks, this install is set to %s", label, strings.Join(r.Profiles, ","), o.FirewallProfile)
-			default:
-				allowed = true
+			fault, networks := ruleFault(r, protocol, o, need.categories(), need)
+			if fault == "" {
+				for i := range allows {
+					allows[i] = true
+				}
 				continue
 			}
-			onlyProfile = onlyProfile && strings.Contains(fault, "applies to")
-			problems = append(problems, fault)
+			aboutNetworks = aboutNetworks && networks
+			allAboutNetworks = allAboutNetworks && networks
+			if networks && len(want) > 0 {
+				// Where it applies, it lets the traffic in.
+				some := false
+				for i, category := range want {
+					if profilesCover(r.Profiles, category) {
+						allows[i], some = true, true
+					}
+				}
+				if some {
+					continue
+				}
+			}
+			said = true
+			st.problems = append(st.problems, fault)
 		}
-		if !seen {
-			problems = append(problems, "there is no "+protocol+" rule")
-			blocked = true
-			continue
+		switch {
+		case !seen:
+			st.problems = append(st.problems, "there is no "+protocol+" rule")
+			st.blocked, allAboutNetworks = true, false
+		case !slices.Contains(allows, true) && !(aboutNetworks && len(want) == 0):
+			// Nothing is let in on any network the machine is on. Rules
+			// that only differ from this install's setting cannot be
+			// judged without the networks, and are not called blocked.
+			st.blocked = true
 		}
-		if !allowed && !onlyProfile {
-			blocked = true
+		for i := range covered {
+			covered[i] = allows[i] && (first || covered[i])
+			if !allows[i] && !said {
+				lacking[i] = append(lacking[i], protocol)
+			}
+		}
+		first = false
+	}
+	if len(want) == 0 {
+		st.networksOnly = len(st.problems) > 0 && allAboutNetworks
+		return st
+	}
+	var letIn, leftOut []int
+	for i, ok := range covered {
+		if ok {
+			letIn = append(letIn, i)
+		} else {
+			leftOut = append(leftOut, i)
 		}
 	}
-	return problems, blocked
+	switch {
+	case len(letIn) == 0:
+		// No network has both protocols letting traffic in on it.
+		st.blocked = true
+		for i, protocols := range lacking {
+			if len(protocols) > 0 {
+				st.problems = append(st.problems, fmt.Sprintf("%s rule does not apply on %s networks (%s)",
+					strings.Join(protocols, " and "), want[i], strings.Join(need.kinds[i].connections, ", ")))
+			}
+		}
+	case len(leftOut) > 0 && !st.blocked:
+		for _, i := range letIn {
+			st.letIn = append(st.letIn, need.namesOf(i)...)
+		}
+		for _, i := range leftOut {
+			st.partial = append(st.partial, need.namesOf(i)...)
+		}
+	}
+	st.networksOnly = len(st.problems) > 0 && allAboutNetworks
+	return st
+}
+
+// namesOf names the i-th network: by its connections, or, where none
+// was read, by its kind.
+func (n firewallNeed) namesOf(i int) []string {
+	if len(n.kinds[i].connections) > 0 {
+		return n.kinds[i].connections
+	}
+	return []string{n.kinds[i].category + " networks"}
+}
+
+// ruleFault says what keeps one inbound rule from letting the agent's
+// traffic in, and whether that is only a matter of the networks it applies
+// to.
+func ruleFault(r fwRule, protocol string, o Options, want string, need firewallNeed) (fault string, aboutNetworks bool) {
+	label := protocol + " rule"
+	switch {
+	case !r.Enabled:
+		return label + " is disabled", false
+	case r.Action == "block":
+		return label + " blocks the program", false
+	case r.Program != "" && r.Program != "any" && !samePath("windows", r.Program, o.Exe):
+		return fmt.Sprintf("%s is for another copy, %s", label, r.Program), false
+	case !portCovers(r.LocalPort, o.portList()...):
+		return fmt.Sprintf("%s covers ports %s, the agent uses %s", label, r.LocalPort, o.ports()), false
+	case !profilesCover(r.Profiles, want):
+		return need.networkFault(label, r.Profiles), true
+	}
+	return "", false
 }
 
 // ruleProfiles is the networks the rules apply to, as one list.
@@ -522,51 +805,6 @@ type netProfile struct {
 func networkProfileArgs() []string {
 	return []string{"-NoProfile", "-Command",
 		`Get-NetConnectionProfile | ForEach-Object { '{0}|{1}|{2}' -f $_.InterfaceAlias, $_.NetworkCategory, $_.IPv4Connectivity }`}
-}
-
-// windowsNetworkFinding is about the profile of the networks the machine
-// is on. Rules for Private and Domain networks do nothing on a Public one,
-// and Windows calls a network Public until someone says otherwise: a
-// direct Ethernet cable and a phone hotspot always are.
-func (s *session) windowsNetworkFinding() *Finding {
-	out, err := s.query(powershell, networkProfileArgs()...)
-	if err != nil {
-		return nil
-	}
-	var public []string
-	for _, p := range activeNetProfiles(out) {
-		if strings.EqualFold(p.category, "Public") {
-			public = append(public, p.alias)
-		}
-	}
-	if len(public) == 0 {
-		return nil
-	}
-	if networksCoverPublic(s.readFirewall(), s.inst.opts) {
-		return nil
-	}
-	return &Finding{
-		Severity: SeverityWarn,
-		Title:    "The current network is set to Public",
-		Detail: fmt.Sprintf("Windows applies its Public profile to %s. Tailpaw's firewall rules only apply to Private and Domain networks, so on that network other devices cannot discover or reach this one.",
-			strings.Join(public, ", ")),
-		Fix: "Set the network to Private (Settings > Network & Internet > the connection > Private network), or let the rules apply to every network: run \"tailpaw agent install --firewall-profile any\" as administrator.",
-	}
-}
-
-// networksCoverPublic says whether the rules as they are let Public
-// networks in. What could not be read is trusted to be what was asked
-// for.
-func networksCoverPublic(st firewallState, o Options) bool {
-	if st.unreadable != "" || len(st.rules) == 0 {
-		return o.FirewallProfile == FirewallAny
-	}
-	for _, r := range st.rules {
-		if r.Direction == "in" && r.Enabled && r.Action == "allow" && profilesCover(r.Profiles, "public") {
-			return true
-		}
-	}
-	return false
 }
 
 // activeNetProfiles lists the connections that carry traffic. An adapter

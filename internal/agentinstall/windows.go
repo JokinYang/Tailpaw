@@ -191,6 +191,7 @@ func (s *session) installFirewall() {
 			s.record(a)
 		}
 		s.note("The firewall rules need an administrator prompt. Until they exist, Windows asks the first time the agent listens on a network: choose Allow access. Cancelling makes Windows create rules that block tailpaw.exe instead, and nothing on the LAN can reach this device afterwards.")
+		s.publicNetworkHint()
 		return
 	}
 	if elevated, err := s.elevated(); err != nil || !elevated {
@@ -198,6 +199,10 @@ func (s *session) installFirewall() {
 			s.skip(a.Title, a.Command, "needs an administrator prompt")
 		}
 		s.note("The firewall rules were not created: Windows Firewall only changes for an administrator. Until \"tailpaw agent install\" is run as administrator once, Windows asks the first time the agent listens on a network. Choose Allow access. Cancelling makes Windows create rules that block tailpaw.exe, and nothing on the LAN can reach this device afterwards; tailpaw agent doctor recognizes that.")
+		// Nothing was made here, so what is at stake is the install that
+		// is still to come: asked what the networks are, it says on which
+		// to ask for other rules than the default ones.
+		s.publicNetworkNote(false)
 		return
 	}
 	// The old rules go first, so that installing again with other ports or
@@ -216,6 +221,45 @@ func (s *session) installFirewall() {
 			s.note("The %s firewall rule was not created: %s traffic from the LAN stays blocked. Rerun \"tailpaw agent install\" as administrator.", protocol, protocol)
 		}
 	}
+	s.publicNetworkNote(true)
+}
+
+// publicNetworkNote warns, in a real install, when the machine is on a
+// Public network and the rules an install with these settings makes do not
+// apply there. Rules for Private and Domain networks do nothing on a Public
+// one, and Windows calls a network Public until someone says otherwise, so
+// an install with the default profile can replace rules that work on that
+// network with ones that do not. It asks the system what the networks are,
+// which is why only a real install says it: a dry run consults nothing, and
+// says publicNetworkHint instead.
+//
+// made says whether this install made the rules. After it has, what is
+// wrong is there now: devices on that network cannot reach this one. Without
+// an administrator nothing was made, and the rules Windows makes when it
+// asks and is answered Allow access cover the network it asked about; what
+// is wrong then is in the install still to come, which takes those away.
+func (s *session) publicNetworkNote(made bool) {
+	public := s.publicLeftOut()
+	if len(public) == 0 {
+		return
+	}
+	on, profiles := strings.Join(public, ", "), profileWords(s.inst.opts.FirewallProfile)
+	if made {
+		s.note("This machine is on a Public network right now (%s). The rules apply to %s networks only, so devices on that network cannot discover or reach this one. To let them in as well, still only from the local subnet: run \"tailpaw agent install --firewall-profile %s\" as administrator.",
+			on, profiles, FirewallAny)
+		return
+	}
+	s.note("This machine is on a Public network right now (%s). The rules \"tailpaw agent install\" makes with these settings apply to %s networks only, and let nothing in on that network. When it is run as administrator, run it as \"tailpaw agent install --firewall-profile %s\" instead: those rules cover this network as well, still only from the local subnet.",
+		on, profiles, FirewallAny)
+}
+
+// publicNetworkHint is what can be said about Public networks without
+// asking the system anything.
+func (s *session) publicNetworkHint() {
+	if s.inst.opts.coversProfile("public") {
+		return
+	}
+	s.note("On a Public network these rules let nothing in: Windows calls a network Public until someone says otherwise, and a direct Ethernet cable and a phone hotspot always are. On such a network, install with --firewall-profile %s.", FirewallAny)
 }
 
 // uninstallWindows removes everything Install may have set up, whichever
@@ -279,9 +323,16 @@ func (s *session) removeService(stop, del Action) error {
 
 // removeFirewall deletes the rules named Tailpaw. It needs an
 // administrator, and leftover rules only let Tailpaw's own traffic in, so
-// failing here is a note.
+// failing here is a note. A dry run prints the plan and asks nothing,
+// neither whether there are rules nor whether they could be removed.
 func (s *session) removeFirewall() {
 	del := firewallDeleteAction()
+	if s.dryRun() {
+		del.Title += " if present"
+		s.record(del)
+		s.note("Removing the firewall rules needs an administrator prompt.")
+		return
+	}
 	if elevated, err := s.elevated(); err != nil || !elevated {
 		s.skip(del.Title, del.Command, "needs an administrator prompt")
 		if firewall := s.readFirewall(); len(firewall.rules) > 0 {

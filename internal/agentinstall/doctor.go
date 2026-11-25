@@ -53,21 +53,95 @@ func unreachableFinding(dataDir string, listening int) Finding {
 }
 
 // notRunningFinding is for when no agent is there. evidence is how that
-// was told, in a sentence.
-func (s *session) notRunningFinding(evidence string) Finding {
+// was told, in a sentence. startsByItself says whether something is set up
+// to start the agent: signing out and in again, or starting its unit, only
+// helps when there is, and a unit that was never installed cannot be
+// started at all.
+func (s *session) notRunningFinding(evidence string, startsByItself bool) Finding {
 	o := s.inst.opts
 	if s.inst.goos == "windows" {
 		if o.Mode == ModeService {
+			if !startsByItself {
+				return errf("The agent is not running", evidence, s.installCommand()+" as administrator")
+			}
 			return errf("The agent is not running", evidence, "Start the service from an elevated PowerShell window: Start-Service "+Name)
 		}
-		return errf("The agent is not running", evidence,
-			fmt.Sprintf("Sign out and in again, or start it now: \"%s\" %s", o.Exe, strings.Join(quotedArgs(runArgsFor(o, "windows")), " ")))
+		now := fmt.Sprintf("\"%s\" %s", o.Exe, strings.Join(quotedArgs(runArgsFor(o, "windows")), " "))
+		if startsByItself {
+			return errf("The agent is not running", evidence, "Sign out and in again, or start it now: "+now)
+		}
+		return errf("The agent is not running", evidence, "Start it now: "+now+". To have it start at sign-in: "+s.installCommand()+".")
 	}
 	if o.Mode == ModeService {
+		if !startsByItself {
+			return errf("The agent is not running", evidence, s.installCommand()+" with sudo")
+		}
 		return errf("The agent is not running", evidence, "Start it: sudo systemctl start "+unitName)
+	}
+	if !startsByItself {
+		return errf("The agent is not running", evidence,
+			fmt.Sprintf("Start it now: \"%s\" %s. To have it start at login: %s.", o.Exe, strings.Join(quotedArgs(runArgsFor(o, "linux")), " "), s.installCommand()))
 	}
 	return errf("The agent is not running", evidence, "Start it: systemctl --user start "+unitName)
 }
+
+// installCommand is `tailpaw agent install` as a finding should tell
+// someone to run it on this machine: in the mode that was asked about, with
+// every setting it was given that is not the default, and on Windows for
+// the networks the machine is on. A finding made for `doctor
+// --firewall-profile any`, for other ports or for another data directory,
+// that named a plain install would have had something else installed than
+// what it judged: rules that leave out the network, rules for other ports,
+// or an agent that starts without its identity and its clients.
+func (s *session) installCommand() string {
+	o, goos := s.inst.opts, s.inst.goos
+	cmd := "tailpaw agent install"
+	if o.Mode == ModeService {
+		cmd += " --mode service"
+		if goos == "linux" && o.ServiceUser != "" {
+			cmd += " --service-user " + o.ServiceUser
+		}
+	}
+	switch {
+	case s.rulesLeaveOutPublic():
+		cmd += " --firewall-profile " + FirewallAny
+	case o.FirewallProfile != FirewallPrivate:
+		cmd += " --firewall-profile " + o.FirewallProfile
+	}
+	if o.SSHPort != DefaultSSHPort {
+		cmd += fmt.Sprintf(" --ssh-port %d", o.SSHPort)
+	}
+	if o.RelayPort != DefaultRelayPort {
+		cmd += fmt.Sprintf(" --relay-port %d", o.RelayPort)
+	}
+	if dir := o.explicitDataDir(goos); dir != "" {
+		cmd += " " + strings.Join(quotedArgs([]string{"--data-dir", dir}), " ")
+	}
+	return cmd
+}
+
+// rulesLeaveOutPublic reports whether a plain install would leave Public
+// networks out while this machine is on one. Rules for Private and Domain
+// networks do nothing on a Public one, and Windows calls a network Public
+// until someone says otherwise: a direct Ethernet cable and a phone hotspot
+// always are. An install that replaces rules which cover that network with
+// ones that do not is what this keeps a finding from recommending.
+func (s *session) rulesLeaveOutPublic() bool { return len(s.publicLeftOut()) > 0 }
+
+// publicLeftOut names the Public networks this machine is on that the
+// rules this install makes would not apply to.
+func (s *session) publicLeftOut() []string {
+	o := s.inst.opts
+	if s.inst.goos != "windows" || o.coversProfile("public") {
+		return nil
+	}
+	return s.networks().public()
+}
+
+// networkFix is what to do when rules leave out a network the machine is on.
+const networkFix = "Either change the network's profile in Windows (Settings > Network & Internet > the connection > Private network), " +
+	"or let the rules apply to every network, Public ones included: run \"tailpaw agent install --firewall-profile any\" as administrator. " +
+	"They still let in the local subnet only."
 
 // portsFindings names the ports nothing is bound to. A port that is not
 // bound cannot be reached, whatever the firewall says.

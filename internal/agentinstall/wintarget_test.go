@@ -55,8 +55,13 @@ func TestWindowsUserModeInstallNeedsNoAdministrator(t *testing.T) {
 	if got := h.runKey.values["Tailpaw"]; got != winRunValue {
 		t.Errorf("Run value = %q, want %q", got, winRunValue)
 	}
-	if len(h.runner.calls) != 0 {
-		t.Errorf("commands run without an administrator: %v", h.runner.calls)
+	// Nothing is changed without an administrator. What the networks are
+	// may be asked, to say which ones the rules would leave out: asking
+	// changes nothing, and is the only command run.
+	for _, c := range h.runner.calls {
+		if c != winNetProfiles {
+			t.Errorf("a command other than the question about the networks ran without an administrator: %q", c)
+		}
 	}
 	if len(rep.Failed()) != 0 {
 		t.Errorf("nothing failed without being a note: %+v", rep.Failed())
@@ -103,6 +108,119 @@ func TestWindowsFirewallCommandsAreExact(t *testing.T) {
 		if got := in.opts.firewallAddArgs("TCP"); !reflect.DeepEqual(got, wantArgs) {
 			t.Errorf("profile %q: args = %q, want %q", tc.given, got, wantArgs)
 		}
+	}
+}
+
+// TestWindowsInstallWarnsAboutPublicNetworks is about a machine on a Public
+// network, where rules for Private and Domain networks, the default, let
+// nothing in. A real install says so for the machine it is on, whether it
+// made the rules or, for want of an administrator, left them to the install
+// that is still to come; a dry run, which consults nothing, says it in
+// general; and with any, which covers every network, there is nothing to
+// say.
+func TestWindowsInstallWarnsAboutPublicNetworks(t *testing.T) {
+	cases := []struct {
+		name       string
+		profile    string
+		dryRun     bool
+		elevated   bool
+		networks   string
+		unreadable bool
+		wantNote   string
+		notWant    string
+	}{
+		{"an install, on a public network", "", false, true, "WLAN|Public|Internet\r\n", false, "on a Public network right now (WLAN)", ""},
+		{"an install, on a private network", "", false, true, "WLAN|Private|Internet\r\n", false, "", ""},
+		{"a dry run, which consults nothing", "", true, true, "", false, "On a Public network these rules let nothing in", ""},
+		{"a dry run with any", "any", true, true, "", false, "", ""},
+		{"an install with any", "any", false, true, "WLAN|Public|Internet\r\n", false, "", ""},
+		// Without an administrator no rule was made, so nothing is kept
+		// out yet. What is said is about the install still to come: run
+		// as administrator plainly, it would replace the rules Windows
+		// makes when answered Allow access, which cover that network.
+		{"an install without an administrator, on a public network", "", false, false, "WLAN|Public|Internet\r\n", false,
+			"on a Public network right now (WLAN). The rules \"tailpaw agent install\" makes with these settings apply to Private and Domain networks only",
+			"so devices on that network cannot discover or reach this one"},
+		{"an install without an administrator, on a private network", "", false, false, "WLAN|Private|Internet\r\n", false, "", ""},
+		{"an install without an administrator and any", "any", false, false, "WLAN|Public|Internet\r\n", false, "", ""},
+		// Nothing is said when the networks could not be read, and the
+		// install goes through all the same.
+		{"an install without an administrator, networks unreadable", "", false, false, "", true, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in, h := newInstaller(t, "windows", Options{Exe: winTestExe, FirewallProfile: tc.profile, DryRun: tc.dryRun}, WithElevated(elevated(tc.elevated)))
+			if tc.unreadable {
+				h.runner.willErr(winNetProfiles, "powershell is not available\r\n")
+			} else if tc.networks != "" {
+				h.runner.will(winNetProfiles).out = tc.networks
+			}
+			rep, err := in.Install(context.Background())
+			if err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			notes := strings.Join(rep.Notes, "\n")
+			if !strings.Contains(notes, tc.wantNote) || (tc.wantNote == "" && strings.Contains(notes, "Public network")) {
+				t.Errorf("notes = %q, want %q", rep.Notes, tc.wantNote)
+			}
+			if tc.notWant != "" && strings.Contains(notes, tc.notWant) {
+				t.Errorf("notes say what is not so when no rule was made: %q", rep.Notes)
+			}
+			if tc.dryRun && h.runner.ran("Get-NetConnectionProfile") {
+				t.Errorf("a dry run asked what the networks are: %v", h.runner.calls)
+			}
+			// What was asked is not among the actions: asking is not doing.
+			for _, a := range rep.Actions {
+				if strings.Contains(a.Command, "Get-NetConnectionProfile") {
+					t.Errorf("the question about the networks is listed as an action: %+v", a)
+				}
+			}
+		})
+	}
+}
+
+// TestInstallCommandCarriesTheSettings: the install command a finding names
+// is for the settings doctor was given. One that named a plain install would
+// have had something else installed than what was judged: rules that leave
+// out the network, rules for other ports, or an agent that starts on
+// another data directory, without its identity and its clients.
+func TestInstallCommandCarriesTheSettings(t *testing.T) {
+	cases := []struct {
+		name     string
+		goos     string
+		opts     Options
+		networks string
+		want     string
+	}{
+		{"nothing given", "windows", Options{}, "WLAN|Private|Internet\r\n", "tailpaw agent install"},
+		{"service mode", "windows", Options{Mode: ModeService}, "WLAN|Private|Internet\r\n", "tailpaw agent install --mode service"},
+		{"any, on a private network", "windows", Options{FirewallProfile: "any"}, "WLAN|Private|Internet\r\n", "tailpaw agent install --firewall-profile any"},
+		// Asked for with the default profile, the command names the one
+		// that works on the network the machine is on.
+		{"the default profile, on a public network", "windows", Options{}, "WLAN|Public|Internet\r\n", "tailpaw agent install --firewall-profile any"},
+		{"other ports", "windows", Options{SSHPort: 50000, RelayPort: 50001}, "WLAN|Private|Internet\r\n", "tailpaw agent install --ssh-port 50000 --relay-port 50001"},
+		{
+			"everything else, and a data directory with a space in it", "windows",
+			Options{Mode: ModeService, FirewallProfile: "any", SSHPort: 50000, RelayPort: 50001, DataDir: `D:\Agent Data`},
+			"WLAN|Public|Internet\r\n",
+			`tailpaw agent install --mode service --firewall-profile any --ssh-port 50000 --relay-port 50001 --data-dir "D:\Agent Data"`,
+		},
+		{"nothing given", "linux", Options{Mode: ModeService}, "", "tailpaw agent install --mode service"},
+		{"another account for the service", "linux", Options{Mode: ModeService, ServiceUser: "tailpaw"}, "", "tailpaw agent install --mode service --service-user tailpaw"},
+		{"another data directory", "linux", Options{DataDir: "/srv/tailpaw/agent"}, "", "tailpaw agent install --data-dir /srv/tailpaw/agent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.goos+" "+tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.Exe = map[string]string{"windows": winTestExe, "linux": linTestExe}[tc.goos]
+			in, h := newInstaller(t, tc.goos, opts)
+			if tc.networks != "" {
+				h.runner.will(winNetProfiles).out = tc.networks
+			}
+			if got := in.session(context.Background()).installCommand(); got != tc.want {
+				t.Errorf("installCommand() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -206,6 +324,67 @@ func TestWindowsFirewallFailureIsANote(t *testing.T) {
 	if notes := strings.Join(rep.Notes, "\n"); !strings.Contains(notes, "TCP firewall rule was not created") {
 		t.Errorf("notes = %q", rep.Notes)
 	}
+}
+
+// TestWindowsFirewallRemove is `tailpaw agent firewall --remove`. A dry run
+// prints the plan and asks nothing. Without an administrator the rules are
+// left alone, and the report says they are still there when there are.
+func TestWindowsFirewallRemove(t *testing.T) {
+	removeTitle := "Remove the firewall rules named " + Name
+	t.Run("a dry run asks nothing", func(t *testing.T) {
+		for _, yes := range []bool{true, false} {
+			in, h := newInstaller(t, "windows", Options{Exe: winTestExe, DryRun: true}, WithElevated(elevated(yes)))
+			rep, err := in.Firewall(context.Background(), true)
+			if err != nil {
+				t.Fatalf("Firewall: %v", err)
+			}
+			want := []Action{{Title: removeTitle + " if present", Command: winNetshDelete}}
+			if len(h.runner.calls) != 0 || !reflect.DeepEqual(rep.Actions, want) {
+				t.Errorf("elevated %v: asked %q, actions %+v; want nothing asked, and %+v", yes, h.runner.calls, rep.Actions, want)
+			}
+			if notes := strings.Join(rep.Notes, " "); !strings.Contains(notes, "Removing the firewall rules needs an administrator prompt") {
+				t.Errorf("elevated %v: notes = %q", yes, rep.Notes)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		rules   func() string // netsh's answer about the rules; none when nil
+		still   bool          // the rules are still there, and it is said
+		skipped bool
+	}{
+		{"without an administrator, rules there", func() string { return zhRules(zhTCP(), zhUDP()) }, true, true},
+		{"without an administrator, no rules", nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, h := newInstaller(t, "windows", Options{Exe: winTestExe}, WithElevated(elevated(false)))
+			if tc.rules != nil {
+				h.runner.will(winNetshShow).out = tc.rules()
+			}
+			rep, err := in.Firewall(context.Background(), true)
+			if err != nil || len(rep.Failed()) != 0 {
+				t.Fatalf("Firewall = %v with %+v failed", err, rep.Failed())
+			}
+			// The rules are read, to say whether they are still there,
+			// and are not touched.
+			if len(rep.Actions) != 1 || rep.Actions[0].Title != removeTitle || rep.Actions[0].Skipped == "" || h.runner.ran("delete rule") {
+				t.Errorf("actions = %+v, commands = %q", rep.Actions, h.runner.calls)
+			}
+			if notes := strings.Join(rep.Notes, " "); strings.Contains(notes, "are still there") != tc.still {
+				t.Errorf("notes = %q, want it said that the rules are still there: %v", rep.Notes, tc.still)
+			}
+		})
+	}
+	t.Run("with an administrator", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe}, WithElevated(elevated(true)))
+		rep, err := in.Firewall(context.Background(), true)
+		if err != nil || len(rep.Failed()) != 0 || len(rep.Actions) != 1 || rep.Actions[0].Skipped != "" {
+			t.Fatalf("Firewall = %v with %+v failed, actions %+v", err, rep.Failed(), rep.Actions)
+		}
+		if !reflect.DeepEqual(h.runner.calls, []string{winNetshDelete}) || rep.Actions[0].Command != winNetshDelete {
+			t.Errorf("commands = %q, action = %+v; want the one netsh delete", h.runner.calls, rep.Actions[0])
+		}
+	})
 }
 
 func TestWindowsFirstInstallHasNoOldRulesToRemove(t *testing.T) {
