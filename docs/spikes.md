@@ -138,6 +138,18 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 | MCP：`scripts/mcp-smoke.py` 的 49 项 | Linux↔Linux、Linux→Windows、Windows→Windows、Windows→Linux 四种组合全部通过（2026-11-26 修复之后是 50 项，见第 54 项） |
 | 发布件冒烟：`scripts/smoke.sh` | Linux 发布件，命令行 13 项 + MCP 49 项全部通过 |
 
+**2026-11-26 修复之后的复验**（两边的发布件都用最后的代码重新构建；Windows 版 sha256 `8b2a7df3…`，Linux 版 `b8cc6912…`）：
+
+| 场景 | 结果 |
+|---|---|
+| 自动化（最后一遍，开着 `TAILPAW_TEST_PTY=1`、`TAILPAW_TEST_START=1`） | Windows 全量 18 个包、Linux 全量 18 个包（二进制都是现编的）、用系统自带 OpenSSH 的对接 3 项、Windows 上的竞态检测 14 个包、Linux 上的竞态检测 5 个包，全部通过；`gofmt`、`go vet` 干净 |
+| OpenSSH 9.5（Windows）→ Windows 设备；OpenSSH 8.2（Linux）→ Windows 设备 | 各 10 段全部通过：命令、stdin、`sftp`、两种协议的 `scp`、盘符路径的两种写法、到回环的转发；到非回环的转发被拒。主机密钥都与配对时钉住的一致 |
+| `discover --json` | 一台设备一条：Windows 客户端看到 `win-bench` 的 6 个地址，WSL 的客户端看到 4 个 |
+| MCP：`scripts/mcp-smoke.py`，Windows 客户端 → Windows 设备；Linux 客户端 → Windows 设备 | 各 50 项通过、0 失败、0 跳过。Windows 上连跑两遍，第二遍带着第一遍留下的文件 |
+| `scripts/smoke.sh --mcp`，Linux 发布件 | 命令行 13 项 + MCP 50 项全部通过 |
+| 设备用完客户端之后忘掉它 | 客户端限定 `tunnel-lan` 连着执行三条命令；agent（`--verbose`）的日志里「收到宣告」9 次，12 秒后「忘掉客户端」9 次 |
+| 用户自己的历史文件 | WSL 的 `.zsh_history`、`.python_history`、`.viminfo`、`.bash_history` 和 Windows 的 `.python_history`、`.viminfo`、`ConsoleHost_history.txt`、nvim 的 shada，在全部测试、竞态检测和这几遍冒烟前后逐字节相同 |
+
 **系统自带的 OpenSSH 客户端**（第 35 项，M1）。客户端用的都是 Tailpaw 本地工具的私钥；设备的主机密钥先与配对时钉住的指纹核对过；传输的文件逐字节相同。
 
 | 客户端 → 设备 | `ssh` 命令、stdin | `sftp` | `scp`（SFTP 协议） | `scp`（旧协议） | `-L` 到设备回环 | `-L` 到非回环 |
@@ -162,7 +174,7 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 | 44 | 时长旗标的两个角落 | 裸数字大到放不进 `time.Duration` 时溢出成负数，`exec --wait` 把负数读作「立刻移交」；而 `--wait 0` 反而是默认的 10 秒（要立刻得写 `--wait=-1`），和 MCP 的 `wait_s: 0` 正相反 | 时长旗标不接受负数，放不下的按最长计；`--wait 0` 就是不等（`cli/flags.go`、`local_exec.go`，`TestDurationFlag`） |
 | 45 | 防火墙规则只覆盖一部分网络 | 规则按流量到达的那条连接的配置文件套用。专用局域网外加一块带流量的公用虚拟网卡（代理、VPN）的机器上，专用+域的规则让局域网进得来，`doctor` 却报成「整台机器在公用网络上、局域网进不来」；还有一种写法把「TCP 覆盖一个网络、UDP 覆盖另一个」当成没问题 | `doctor` 按每个活动网络上 TCP、UDP 是否都有规则生效来判断：全都不通才是错，部分通是提醒。它给出的安装命令带上 `--firewall-profile any`、非默认端口和数据目录（以前 `doctor --firewall-profile any` 建议的却是不带这个旗标的安装）。未提权的真实安装在公用网络上也提醒（以前只有空跑和提权之后提醒）。`tailpaw agent firewall --remove --dry-run` 只打印计划，什么都不问（`agentinstall`） |
 | 46 | 输出分页切在行与字符的边界 | 按 `max_bytes` 分页时，页在任意字节处截断：切在行中间，按行判断编码的读端读到半行就判错；切在多字节字符中间，两页都不是合法 UTF-8，中文输出从切点起全是乱码。内联输出的头尾也切在行中间 | 页优先停在行尾（8 KiB 内有行尾就停），否则停在字符边界；程序刚写出半个字符时先扣住不发；内联输出的头是整行、尾从整行开始（`agent/rpc.go`，`TestOutputIsCutWhereTextReadsWhole`、`TestCharacterBeingWrittenIsKeptBack`） |
-| 47 | 被中转的应答回的是哪个探针 | 带 TUN 的代理把发现应答中转得以本机地址为来源（第 32 项）。应答只带着探针的 nonce，按来源对不上「这是发给哪个地址的探针」，归并设备时就把代理的地址当成设备的一个地址 | 每个单播目的地一个 nonce，应答回显的是哪个就知道问的是哪；单播应答的来源记探针的目的地，不记数据报的来源（`discover/prober.go`，`TestProbeAnswerHandedBackFromElsewhere`） |
+| 47 | 被中转的应答回的是哪个探针 | 带 TUN 的代理把发现应答中转得以本机地址为来源（第 32 项）。应答只带着探针的 nonce，按来源对不上「这是发给哪个地址的探针」，归并设备时就把代理的地址当成设备的一个地址 | 每个单播目的地一个 nonce，应答回显的是哪个就知道问的是哪；单播应答的来源记探针的目的地，不记数据报的来源（`discover/prober.go`，`TestProbeAnswerHandedBackFromElsewhere`）。实测：WSL 里一个全新的客户端只发现到 `172.27.96.1` 一处，代理地址不再自己冒出来。注册表里**已经**记下它的不会消失——那是一条「记住的地址」，以后每次都被单播探测，客户端和 agent 在同一台机器上时设备在那个地址上也应答，于是它一直留着；重新配对（先 `remove`）才没有 |
 | 48 | 配对时另一个设备在同一个地址上应答 | 代理的地址上应答的是本机自己的 agent。`PairLANAt` 原先只在不可达时才换下一个地址，遇到别的设备就直接失败 | 现有的主机密钥不是这台设备的，同样说明这个地址不是它的，换下一个（`client/pair.go`，`TestPairLANAtGoesOnWhenAnotherDeviceAnswers`）。`PairLAN` 的拨号预算是 6 秒，等操作者批准期间可以延长，批准之后到登记之前重新计时 |
 | 49 | 结束命令时别名留下的、还在启动的进程 | 第 27 项的父子表遍历会漏掉正在启动的：`pwsh` 下面的 `cmd.exe` 下面的 `py.exe`、`python.exe`，七次里漏六次——手工结束一个进程，它的父进程接着跑命令的下一行，可能又启动别的；别名正在启动的东西也还没出现在表里 | 找到的先挂起，再一遍遍找，直到下面没有新的（至多 4 遍，每遍间隔 20 毫秒）；然后结束 Job，剩下的通过攥着的句柄结束（句柄开着，进程号不会被复用）。`Close` 先挂起主进程、事后恢复，它只收走 Job 以外的东西。找不到的只有「启动它的父进程已经自己退了」的那一种，例如立刻退出的 `cmd.exe` 留下的 `py.exe`（`winproc/tree_windows.go`，`TestEndsWhatAnAliasStartedBelowAnotherCommand`、`TestFreezeTreeHoldsWhatIsBelow`） |
 | 50 | 引导代码在命令眼里留下的东西 | UTF-8 模式下超过 cmd 一行上限的命令经环境变量带过去，靠一段引导代码取出来。引导代码的变量留在命令的作用域里：`$s` 里是整条命令，严格模式下还多出一个未定义的参数 | 引导代码的变量改成私有的，传进去的 stdin 作为参数、由命令的第一条语句撤掉；环境变量在命令启动前删除（`shellrun/shell_windows.go`，`TestPowerShellCarriedCommandSeesNothingOfTheBootstrap`） |
