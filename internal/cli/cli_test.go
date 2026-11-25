@@ -26,9 +26,10 @@ import (
 // here is one, so no command waits for a person to type.
 
 func TestMain(m *testing.M) {
-	// A test of `tailpaw agent start` has this binary started again, as
-	// the agent: then it is the agent, and runs until it is stopped.
-	if len(os.Args) > 1 && os.Args[1] == "agent" {
+	// Tests of `tailpaw agent start` and `tailpaw mcp` have this binary
+	// started again as the program under test, with its arguments: then it
+	// is that program, the agent or the MCP server, and not a test.
+	if len(os.Args) > 1 && (os.Args[1] == "agent" || os.Args[1] == "mcp") {
 		tunneltest.Hermetic()
 		err := Execute(context.Background(), Options{Version: "0.1.0-test"}, os.Args[1:])
 		if err != nil && err.Error() != "" {

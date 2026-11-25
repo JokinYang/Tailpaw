@@ -117,9 +117,17 @@ func (o Options) stdin() io.Reader {
 	return os.Stdin
 }
 
+// homeEnv redirects both data directories at once, for a device that runs
+// the agent and the local tool side by side, and for tests: the agent
+// keeps its data under it, in "agent", and the local tool in it.
+const homeEnv = "TAILPAW_HOME"
+
 func (o Options) agentDir() string {
 	if o.AgentDir != nil {
 		return o.AgentDir()
+	}
+	if home := os.Getenv(homeEnv); home != "" {
+		return filepath.Join(home, "agent")
 	}
 	return filepath.Join(userConfigDir(), "tailpaw", "agent")
 }
@@ -127,6 +135,9 @@ func (o Options) agentDir() string {
 func (o Options) clientDir() string {
 	if o.ClientDir != nil {
 		return o.ClientDir()
+	}
+	if home := os.Getenv(homeEnv); home != "" {
+		return home
 	}
 	return filepath.Join(userConfigDir(), "tailpaw")
 }

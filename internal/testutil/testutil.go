@@ -56,6 +56,10 @@ type Options struct {
 	WANRelay bool
 	// Discovery answers LAN discovery probes, on the loopback interface.
 	Discovery bool
+	// DiscoveryPort is the UDP port to answer them on: zero lets the
+	// system pick one. A real client that cannot be told the port, as one
+	// started as its own process, needs the usual one.
+	DiscoveryPort int
 	// Version is the agent's version string. Empty means "0.1.0-test".
 	Version string
 }
@@ -138,7 +142,7 @@ func StartDevice(t *testing.T, opt Options) *Device {
 		cfg.WAN = true
 	}
 	if opt.Discovery {
-		cfg.DiscoverBind, cfg.DiscoverPort = "127.0.0.1", 0
+		cfg.DiscoverBind, cfg.DiscoverPort = "127.0.0.1", opt.DiscoveryPort
 	}
 	a, err := agent.New(cfg)
 	if err != nil {
