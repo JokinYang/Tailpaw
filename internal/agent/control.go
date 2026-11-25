@@ -55,8 +55,11 @@ const ControlFile = "control.json"
 type ControlStatus struct {
 	Name    string                `json:"name"`
 	DataDir string                `json:"data_dir"`
-	SSHAddr string                `json:"ssh_addr,omitempty"`
-	HostKey string                `json:"host_key"`
+	SSHAddr string `json:"ssh_addr,omitempty"`
+	// DiscoverAddr is where discovery probes are answered; empty when
+	// discovery is off.
+	DiscoverAddr string `json:"discover_addr,omitempty"`
+	HostKey     string `json:"host_key"`
 	Version string                `json:"version"`
 	// PID is the agent's process, for whoever has to end it by hand.
 	PID     int                   `json:"pid"`
@@ -364,6 +367,9 @@ func (a *Agent) controlStatus() ControlStatus {
 	}
 	if addr := a.Addr(); addr != nil {
 		st.SSHAddr = addr.String()
+	}
+	if addr := a.DiscoverAddr(); addr != nil {
+		st.DiscoverAddr = addr.String()
 	}
 	if st.Clients == nil {
 		st.Clients = []clients.Client{}

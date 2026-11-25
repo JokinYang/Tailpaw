@@ -39,3 +39,14 @@ func isTerminal(f *os.File) bool {
 	var mode uint32
 	return windows.GetConsoleMode(windows.Handle(f.Fd()), &mode) == nil
 }
+
+// processAlive reports whether p is still running.
+func processAlive(p *os.Process) bool {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(p.Pid))
+	if err != nil {
+		return false // gone, or not this user's to ask about
+	}
+	defer windows.CloseHandle(h) //nolint:errcheck // only asking
+	event, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && event == uint32(windows.WAIT_TIMEOUT)
+}

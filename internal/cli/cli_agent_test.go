@@ -120,12 +120,13 @@ func (p *agentProcess) waitForStop(t *testing.T) {
 
 // agentStatus is the agent's answer to `tailpaw agent status --data-dir dir`.
 type agentStatus struct {
-	Name    string `json:"name"`
-	DataDir string `json:"data_dir"`
-	SSHAddr string `json:"ssh_addr"`
-	HostKey string `json:"host_key"`
-	PID     int    `json:"pid"`
-	Device  struct {
+	Name         string `json:"name"`
+	DataDir      string `json:"data_dir"`
+	SSHAddr      string `json:"ssh_addr"`
+	DiscoverAddr string `json:"discover_addr"`
+	HostKey      string `json:"host_key"`
+	PID          int    `json:"pid"`
+	Device       struct {
 		LAN struct {
 			SSHPort  int      `json:"ssh_port"`
 			DERPPort int      `json:"derp_port"`
