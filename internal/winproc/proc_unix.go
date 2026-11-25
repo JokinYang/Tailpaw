@@ -56,30 +56,61 @@ func start(o Options) (*proc, error) {
 		return p, nil
 	}
 
-	var devnull *os.File
+	// The pipes are made here rather than with Cmd's StdinPipe, StdoutPipe
+	// and StderrPipe. Wait closes the ends those hand out as soon as the
+	// process exits, and that throws away what the process wrote last: a
+	// command that prints a lot and exits at once leaves up to a pipe's
+	// worth behind, and a reader has usually not come to the end of it yet.
+	// A pipe given to Cmd as an *os.File goes to the child as it is, with
+	// no copying in between, and Wait leaves both ends alone. The parent's
+	// ends are closed by Close, once the output has been read.
+	var childEnds []*os.File
+	defer func() {
+		// The child's side, once the child has its own copies: while the
+		// parent holds an output's write end, that output never reaches EOF.
+		for _, f := range childEnds {
+			f.Close() //nolint:errcheck // nothing is left to report a failed close to
+		}
+	}()
+	// fail gives up a start that failed part way, closing the parent's ends.
+	fail := func(err error) (*proc, error) {
+		for _, c := range []io.Closer{p.in, p.out, p.errS} {
+			if c != nil {
+				c.Close() //nolint:errcheck
+			}
+		}
+		return nil, err
+	}
 	if o.Stdin {
-		if p.in, err = cmd.StdinPipe(); err != nil {
+		r, w, err := os.Pipe()
+		if err != nil {
 			return nil, err
 		}
+		cmd.Stdin, p.in = r, w
+		childEnds = append(childEnds, r)
 	} else {
-		if devnull, err = os.OpenFile(os.DevNull, os.O_RDONLY, 0); err != nil {
+		devnull, err := os.OpenFile(os.DevNull, os.O_RDONLY, 0)
+		if err != nil {
 			return nil, err
 		}
 		cmd.Stdin = devnull
+		childEnds = append(childEnds, devnull)
 	}
-	if p.out, err = cmd.StdoutPipe(); err != nil {
-		devnull.Close()
-		return nil, err
+	if r, w, err := os.Pipe(); err != nil {
+		return fail(err)
+	} else {
+		cmd.Stdout, p.out = w, r
+		childEnds = append(childEnds, w)
 	}
-	if p.errS, err = cmd.StderrPipe(); err != nil {
-		devnull.Close()
-		return nil, err
+	if r, w, err := os.Pipe(); err != nil {
+		return fail(err)
+	} else {
+		cmd.Stderr, p.errS = w, r
+		childEnds = append(childEnds, w)
 	}
 	if err := cmd.Start(); err != nil {
-		devnull.Close()
-		return nil, err
+		return fail(err)
 	}
-	devnull.Close() // the child has its own copy
 	return p, nil
 }
 
@@ -190,7 +221,8 @@ func (p *proc) close() error {
 	if master != nil {
 		master.Close() //nolint:errcheck // nothing is left to report a failed close to
 	}
-	// exec's Wait has already closed the pipes' child ends; these are ours.
+	// The pipes' child ends went at Start, as soon as the child had its
+	// own copies; these, the parent's ends, are what is left to close.
 	for _, c := range []interface{ Close() error }{p.in, p.out, p.errS} {
 		if c != nil {
 			c.Close()

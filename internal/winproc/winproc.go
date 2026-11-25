@@ -62,12 +62,12 @@ func ConsoleSupported() bool { return consoleSupported() }
 
 // Process is a started child process.
 //
-// Read Stdout and Stderr while the process runs, never only after Wait:
-// some platforms close them once the process has exited. Wait returns when
-// the main process exits, but the streams only reach EOF once nothing in
-// the tree holds them any more, and a process the command left behind does.
-// So the order that always works is Wait, Kill (which then only ends what
-// is left), EndOutput, read to EOF, Close.
+// Wait returns when the main process exits, but the streams only reach EOF
+// once nothing in the tree holds them any more, and a process the command
+// left behind does. So the order that always works is Wait, Kill (which
+// then only ends what is left), EndOutput, read to EOF, Close. What the
+// process wrote before it exited is all there to be read after Wait: the
+// streams are closed by Close, and by nothing else.
 //
 // EndOutput is what makes the order the same for a child on a terminal,
 // whose output is the terminal's rather than the program's. On Windows the

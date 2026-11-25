@@ -3,12 +3,15 @@ package winproc
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	_ "tailpaw/internal/testenv" // the shells tests start leave the user's own alone
 )
 
 // script runs one of two scripts with the platform's default scripting
@@ -82,6 +85,69 @@ func TestStreamsAndExitCode(t *testing.T) {
 	}
 	if code != 0 {
 		t.Errorf("exit code = %d, want 0", code)
+	}
+}
+
+// TestOutputOutlivesTheProcess checks that what a command wrote last is
+// still there once it has exited: a command that prints a lot and exits at
+// once leaves the end of it in the pipes, and a reader that has lagged,
+// even by one read, is owed every byte of that. The reader here keeps up
+// until the last few bytes and then stops, so those are in the pipe when
+// the process exits; they are read afterwards, in the order Process
+// documents. More could not be left behind unread: a pipe holds only so
+// much, and a process that has more to write waits for a reader.
+//
+// On Unix, os/exec's own pipe methods fail this: Wait closes the parent's
+// end as soon as the process exits, and what the reader had not come to yet
+// is gone.
+func TestOutputOutlivesTheProcess(t *testing.T) {
+	const (
+		size = 300000
+		// behind is what is left in the pipe when the process exits. It
+		// has to fit a pipe's buffer, which on Windows is 4 KiB.
+		behind = 1024
+	)
+	args := []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+		fmt.Sprintf("[Console]::Out.Write('z' * %d)", size)}
+	if runtime.GOOS != "windows" {
+		args = []string{"sh", "-c", fmt.Sprintf("head -c %d /dev/zero | tr '\\0' z", size)}
+	}
+	p, err := Start(Options{Args: args, NoWindow: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	stderr := make(chan []byte, 1)
+	go func() { d, _ := io.ReadAll(p.Stderr()); stderr <- d }()
+
+	out := p.Stdout()
+	buf := make([]byte, 32<<10)
+	var read int
+	for read < size-behind {
+		n, err := out.Read(buf[:min(len(buf), size-behind-read)])
+		read += n
+		if err != nil {
+			t.Fatalf("reading the first %d bytes, at %d: %v", size-behind, read, err)
+		}
+	}
+	if code, err := p.Wait(); err != nil || code != 0 {
+		t.Fatalf("Wait = %d, %v; want 0, nil", code, err)
+	}
+	p.Kill() //nolint:errcheck // nothing is left, which is the good case; a tree that is gone says so
+	p.EndOutput()
+	rest, err := io.ReadAll(out)
+	errOut := <-stderr
+	p.Close()
+	if err != nil {
+		t.Fatalf("reading what the process left in its pipe: %v", err)
+	}
+	if got := read + len(rest); got != size {
+		t.Errorf("got %d bytes of the %d the command wrote: %d before the exit, %d after", got, size, read, len(rest))
+	}
+	if strings.Trim(string(rest), "z") != "" {
+		t.Error("what was read after the exit is not what the command wrote")
+	}
+	if len(errOut) != 0 {
+		t.Errorf("stderr = %q, want nothing", errOut)
 	}
 }
 

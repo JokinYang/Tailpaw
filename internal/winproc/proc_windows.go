@@ -44,9 +44,15 @@ type proc struct {
 	procHandle windows.Handle
 	job        windows.Handle
 	inJob      bool
+	// created is when the main process was created: nothing below it can
+	// be older.
+	created windows.Filetime
 	// mu guards procHandle, job, inJob and console, which Close takes
 	// away while other methods may still be reading them.
-	mu      sync.Mutex
+	mu sync.Mutex
+	// endMu has Kill and Close end the tree one at a time: each works
+	// through handles the other would otherwise close under it.
+	endMu   sync.Mutex
 	in      *os.File // the caller's end of the child's stdin, if any
 	out     *os.File // the child's stdout
 	errS    *os.File // the child's stderr
@@ -239,6 +245,12 @@ func start(o Options) (*proc, error) {
 	}
 	p.procHandle = pi.Process
 	p.id = int(pi.ProcessId)
+	var exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(pi.Process, &p.created, &exit, &kernel, &user); err != nil {
+		windows.TerminateProcess(pi.Process, 1) //nolint:errcheck // it must not run on unaccounted for
+		windows.ResumeThread(pi.Thread)         //nolint:errcheck
+		return nil, fmt.Errorf("winproc: when the child started: %w", err)
+	}
 
 	// The child is suspended: put it in the job before it runs anything.
 	if err := windows.AssignProcessToJobObject(p.job, pi.Process); err != nil {
@@ -289,14 +301,29 @@ func (p *proc) wait() (int, error) {
 }
 
 func (p *proc) kill() error {
+	p.endMu.Lock()
+	defer p.endMu.Unlock()
 	h, job, inJob := p.handles()
 	if h == 0 {
 		return ErrClosed
 	}
+	// The tree is dealt with while it can still be found, and before the
+	// job takes its parents away: see tree_windows.go. Nothing is reported
+	// of it, since the job's result is the answer to what went wrong where
+	// it can.
+	suspendRoot(h)
+	held := p.freezeTree()
+	var err error
 	if inJob {
-		return windows.TerminateJobObject(job, 1)
+		err = windows.TerminateJobObject(job, 1)
+	} else {
+		err = windows.TerminateProcess(h, 1)
 	}
-	return windows.TerminateProcess(h, 1)
+	if err != nil {
+		resume(h) //nolint:errcheck // not ended after all: it must not be left held either
+	}
+	endHeld(held)
+	return err
 }
 
 // endOutput closes the terminal of a console child, which is what makes
@@ -329,12 +356,27 @@ func (p *proc) close() error {
 	if console != nil {
 		console.Close()
 	}
+
+	// One at a time with Kill: each ends the tree through these handles,
+	// and a handle Close has let go of may be anything by then.
+	p.endMu.Lock()
+	defer p.endMu.Unlock()
+	// What is left of the tree is held still and found while its parents
+	// are still listed: see tree_windows.go.
+	suspendRoot(h)
+	held := p.freezeTree()
 	// Closing the job ends whatever the tree left behind, such as a service
 	// the command started and then exited from.
 	if job != 0 {
 		windows.CloseHandle(job)
 	}
+	endHeld(held)
 	if h != 0 {
+		// A main process the job did not hold was never Close's to end: it
+		// goes on, and must not be left held.
+		if st, err := windows.WaitForSingleObject(h, 0); err == nil && st == uint32(windows.WAIT_TIMEOUT) {
+			resume(h) //nolint:errcheck // the best that can be done for it
+		}
 		windows.CloseHandle(h)
 	}
 	for _, f := range []*os.File{p.in, p.out, p.errS} {
