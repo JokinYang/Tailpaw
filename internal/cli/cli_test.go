@@ -168,6 +168,9 @@ func (h *harness) start(args ...string) *running {
 	}()
 	h.t.Cleanup(func() {
 		cancel()
+		if r.stopped {
+			return // stop already waited for it
+		}
 		select {
 		case <-r.done:
 		case <-time.After(20 * time.Second):
