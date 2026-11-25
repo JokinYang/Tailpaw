@@ -185,6 +185,11 @@ var wireTypes = []struct {
 	{reflect.TypeOf(TaskResizeRequest{}), []string{"id", "cols", "rows"}},
 	{reflect.TypeOf(TaskKillRequest{}), []string{"id"}},
 	{reflect.TypeOf(TaskRemoveRequest{}), []string{"id"}},
+	{reflect.TypeOf(TaskCloseInputRequest{}), []string{"id"}},
+	{reflect.TypeOf(PtyOpenRequest{}), []string{
+		"command", "shell", "dir", "env", "encoding", "cols", "rows", "timeout_s",
+	}},
+	{reflect.TypeOf(PtyReadRequest{}), []string{"id", "offset", "max_bytes", "wait_s"}},
 	{reflect.TypeOf(TaskInfo{}), []string{
 		"id", "status", "outcome", "exit_code", "command", "shell", "dir", "started_at", "finished_at",
 		"timed_out", "tty", "stdout_bytes", "stderr_bytes", "error",

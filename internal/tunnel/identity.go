@@ -200,15 +200,48 @@ func (id *Identity) SetWANRegion(region *tailcfg.DERPRegion) error {
 }
 
 // WANAddr is the tailcat address through the public relay, which carries
-// the whole region so that a client needs no relay map. It fails with
+// the relay's region so that a client needs no relay map. It fails with
 // ErrNoWANRegion while the device has no region.
+//
+// The region goes in with at most two of its relay nodes (see
+// trimRegion): the address is what a pairing string and its QR code are
+// made of, and every node beyond the second makes those bigger for no
+// gain in reach.
 func (id *Identity) WANAddr() (string, error) {
 	id.mu.Lock()
 	defer id.mu.Unlock()
 	if len(id.priv.Public.Region) == 0 {
 		return "", ErrNoWANRegion
 	}
-	return string(id.priv.Public.Addr()), nil
+	ci := id.priv.Public
+	ci.RegionID = 0
+	ci.Region = []*tailcfg.DERPRegion{trimRegion(ci.Region[0])}
+	return string(ci.Addr()), nil
+}
+
+// maxRelayNodes is how many of a region's relay nodes an address carries.
+const maxRelayNodes = 2
+
+// trimRegion is region with at most maxRelayNodes of its nodes, leaving
+// out the ones that only answer STUN: two relays are enough for a
+// connection to survive one being down, and tailcat's own client builds
+// its addresses the same way. The full region stays in the identity.
+func trimRegion(region *tailcfg.DERPRegion) *tailcfg.DERPRegion {
+	c := cloneRegion(region)
+	var nodes []*tailcfg.DERPNode
+	for _, n := range c.Nodes {
+		if n != nil && !n.STUNOnly && len(nodes) < maxRelayNodes {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) == len(c.Nodes) {
+		return c
+	}
+	if len(nodes) == 0 {
+		return c // nothing to trim down to; leave the region as it is
+	}
+	c.Nodes = nodes
+	return c
 }
 
 // PairingAddr is the tailcat address a pairing string for this device

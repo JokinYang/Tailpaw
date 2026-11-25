@@ -39,6 +39,8 @@ const (
 	MethodAgentClients = "agent.clients"
 	MethodAgentRevoke  = "agent.revoke"
 	MethodAgentLogs    = "agent.logs"
+	// MethodAgentStop ends the agent; it answers first.
+	MethodAgentStop = "agent.stop"
 )
 
 // MethodConfirmEnroll is the one method the agent calls on a caller: on the
@@ -252,6 +254,12 @@ func (a *Agent) serveControl(c *control) {
 			})
 			rpc.Handle(MethodAgentClients, func(context.Context, json.RawMessage) (any, error) {
 				return ControlClientsResult{Clients: a.clients.List()}, nil
+			})
+			rpc.Handle(MethodAgentStop, func(context.Context, json.RawMessage) (any, error) {
+				// The answer goes out on this connection; the agent ends
+				// once it has.
+				go a.Stop()
+				return struct{}{}, nil
 			})
 			rpc.Handle(MethodAgentRevoke, func(_ context.Context, raw json.RawMessage) (any, error) {
 				var req ControlRevokeRequest

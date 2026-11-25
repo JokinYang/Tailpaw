@@ -212,8 +212,13 @@ func (a *Agent) taskResize(ctx context.Context, raw json.RawMessage) (any, error
 		return nil, protocol.NewError(protocol.CodeTaskNotFound, "no task with id %q", req.ID)
 	}
 	if err := task.Resize(req.Cols, req.Rows); err != nil {
-		if errors.Is(err, tasks.ErrNotTTY) {
+		switch {
+		case errors.Is(err, tasks.ErrNotTTY):
 			return nil, protocol.NewError(protocol.CodeUnsupported, "the task has no terminal")
+		case errors.Is(err, tasks.ErrClosed):
+			// A terminal that is gone is not one to resize; saying the
+			// platform cannot would send a reader looking in the wrong place.
+			return nil, protocol.NewError(protocol.CodeInvalidParams, "the task has finished; its terminal is gone")
 		}
 		return nil, protocol.NewError(protocol.CodeInvalidParams, "%v", err)
 	}
@@ -251,6 +256,60 @@ func (a *Agent) taskRemove(ctx context.Context, raw json.RawMessage) (any, error
 	default:
 		return nil, protocol.NewError(protocol.CodeInternalError, "%v", err)
 	}
+}
+
+// taskCloseInput gives a task EOF on its stdin.
+func (a *Agent) taskCloseInput(_ context.Context, raw json.RawMessage) (any, error) {
+	var req protocol.TaskCloseInputRequest
+	if err := protocol.DecodeParams(raw, &req); err != nil {
+		return nil, err
+	}
+	task, ok := a.tasks.Get(tasks.ID(req.ID))
+	if !ok {
+		return nil, protocol.NewError(protocol.CodeTaskNotFound, "no task with id %q", req.ID)
+	}
+	if err := task.CloseInput(); err != nil {
+		return nil, inputError(err)
+	}
+	return struct{}{}, nil
+}
+
+// The terminal methods are the task methods under other names, for a
+// client that thinks in terminals. A terminal is a task on one; what
+// differs is only what the parameters are called, and that a terminal has
+// one stream.
+
+// ptyOpen is task.start for a terminal: it answers at once.
+func (a *Agent) ptyOpen(ctx context.Context, raw json.RawMessage) (any, error) {
+	var req protocol.PtyOpenRequest
+	if err := protocol.DecodeParams(raw, &req); err != nil {
+		return nil, err
+	}
+	return a.taskStart(ctx, mustJSON(protocol.TaskStartRequest{
+		Command: req.Command, Shell: req.Shell, Dir: req.Dir, Env: req.Env, Encoding: req.Encoding,
+		TTY: true, Cols: req.Cols, Rows: req.Rows, TimeoutS: req.TimeoutS,
+	}))
+}
+
+// ptyRead is task.output on the terminal's stream.
+func (a *Agent) ptyRead(ctx context.Context, raw json.RawMessage) (any, error) {
+	var req protocol.PtyReadRequest
+	if err := protocol.DecodeParams(raw, &req); err != nil {
+		return nil, err
+	}
+	return a.taskOutput(ctx, mustJSON(protocol.TaskOutputRequest{
+		ID: req.ID, Stream: protocol.StreamTTY, Offset: req.Offset, MaxBytes: req.MaxBytes, WaitS: req.WaitS,
+	}))
+}
+
+// mustJSON is v as the params of a request. It cannot fail for the request
+// types here, which hold strings, numbers and maps of strings.
+func mustJSON(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
 }
 
 // inputError names why input could not be written.

@@ -24,6 +24,20 @@ const (
 	MethodTaskResize = "task.resize"
 	MethodTaskKill   = "task.kill"
 	MethodTaskRemove = "task.remove"
+	// MethodTaskCloseInput gives a task EOF on its stdin.
+	MethodTaskCloseInput = "task.close_input"
+)
+
+// A terminal is a task on a pseudo-terminal: task.start with "tty": true.
+// The pty methods are the same calls under the names of a terminal, for a
+// client that thinks in terminals rather than tasks; the agent answers
+// both, and nothing differs but the names and the parameters.
+const (
+	MethodPtyOpen   = "pty.open"
+	MethodPtyRead   = "pty.read"
+	MethodPtyWrite  = "pty.write"
+	MethodPtyResize = "pty.resize"
+	MethodPtyClose  = "pty.close"
 )
 
 // Times are time.Time, which encoding/json writes as RFC3339. []byte
@@ -335,6 +349,34 @@ type TaskKillRequest struct {
 // TaskRemoveRequest is the params of task.remove.
 type TaskRemoveRequest struct {
 	ID string `json:"id"`
+}
+
+// TaskCloseInputRequest is the params of task.close_input.
+type TaskCloseInputRequest struct {
+	ID string `json:"id"`
+}
+
+// PtyOpenRequest is the params of pty.open: a terminal to open. Command,
+// Shell, Dir, Env, Encoding, Cols, Rows and TimeoutS are what they are for
+// TaskStartRequest, and the terminal is the task that comes back.
+type PtyOpenRequest struct {
+	Command  string            `json:"command"`
+	Shell    string            `json:"shell"`
+	Dir      string            `json:"dir"`
+	Env      map[string]string `json:"env"`
+	Encoding string            `json:"encoding"`
+	Cols     int               `json:"cols"`
+	Rows     int               `json:"rows"`
+	TimeoutS float64           `json:"timeout_s"`
+}
+
+// PtyReadRequest is the params of pty.read: Offset, MaxBytes and WaitS are
+// what they are for TaskOutputRequest, on the terminal's one stream.
+type PtyReadRequest struct {
+	ID       string  `json:"id"`
+	Offset   int64   `json:"offset"`
+	MaxBytes int     `json:"max_bytes"`
+	WaitS    float64 `json:"wait_s"`
 }
 
 // TaskInfo is the state of a task, returned by itself or in a list.

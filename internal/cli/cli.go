@@ -1,8 +1,19 @@
 // Package cli is the tailpaw command line: `tailpaw agent …` for the device
 // side, and the commands an AI agent or a person uses to reach devices.
+//
+// Every command that reaches a device prints its result the same two ways:
+// for a person, as text meant to be read; with --json, as one JSON object,
+// `{"ok":true,"data":…}` or `{"ok":false,"error":{"code",…}}`. The JSON is
+// the contract with programs and AI agents: the error's code is stable,
+// and its hint says what to do next.
+//
+// Two things are never printed, in either form: the tailcat addresses
+// that carry a device's pre-shared key, and a pairing string, once it has
+// been stored. They are credentials.
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,15 +23,32 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"tailpaw/internal/agent"
+	"tailpaw/internal/client"
 	"tailpaw/internal/protocol"
+	"tailpaw/internal/registry"
 )
+
+// flagSetter is where a command registers its flags.
+type flagSetter = *pflag.FlagSet
+
+// dataError is a failure that has something to show with it, such as the
+// report of an install that stopped half way.
+type dataError struct {
+	err  error
+	data map[string]any
+}
+
+func (e *dataError) Error() string { return e.err.Error() }
+func (e *dataError) Unwrap() error { return e.err }
 
 // Options configure the command line.
 type Options struct {
@@ -28,6 +56,12 @@ type Options struct {
 	// Stdout and Stderr are where output goes. Nil means os.Stdout and
 	// os.Stderr.
 	Stdout, Stderr io.Writer
+	// Stdin is where a command reads a pairing string, or a person's
+	// answer, from. Nil means os.Stdin.
+	Stdin io.Reader
+	// Terminal reports whether a person is there to be asked something.
+	// Nil asks the operating system about standard input.
+	Terminal func() bool
 	// AgentDir returns where the agent keeps its data. Nil means the
 	// user's configuration directory plus "tailpaw/agent".
 	AgentDir func() string
@@ -62,6 +96,13 @@ func (o Options) stderr() io.Writer {
 	return os.Stderr
 }
 
+func (o Options) stdin() io.Reader {
+	if o.Stdin != nil {
+		return o.Stdin
+	}
+	return os.Stdin
+}
+
 func (o Options) agentDir() string {
 	if o.AgentDir != nil {
 		return o.AgentDir()
@@ -93,6 +134,22 @@ type state struct {
 	opts Options
 	// json makes every command print its result as JSON, for programs.
 	json bool
+	// pathFlags, offline and noDiscover are the route flags as given;
+	// paths is what --path comes to.
+	pathFlags  []string
+	offline    bool
+	noDiscover bool
+	paths      []registry.Path
+}
+
+// interactive reports whether a person can be asked something: standard
+// input is a terminal. A command run by a program is not, and must not
+// wait for an answer that nobody will type.
+func (st *state) interactive() bool {
+	if st.opts.Terminal != nil {
+		return st.opts.Terminal()
+	}
+	return isTerminal(os.Stdin)
 }
 
 // NewRoot builds the command tree.
@@ -109,7 +166,13 @@ func NewRoot(opts Options) *cobra.Command {
 		SilenceUsage:  true, // the command has said what went wrong.
 		SilenceErrors: true,
 	}
-	root.PersistentFlags().BoolVar(&st.json, "json", false, "print results as JSON")
+	f := root.PersistentFlags()
+	f.BoolVar(&st.json, "json", false, "print results as JSON, for programs")
+	f.StringSliceVar(&st.pathFlags, "path", nil,
+		"reach devices only over these routes: lan-direct, tunnel-lan, tunnel-wan (repeatable or comma-separated)")
+	f.BoolVar(&st.offline, "offline", false, "do not use the public relay, for a LAN with no internet access")
+	f.BoolVar(&st.noDiscover, "no-discover", false, "do not probe the LAN for where a device is")
+	root.PersistentPreRunE = st.parseRoutes
 	root.SetVersionTemplate("tailpaw {{.Version}} {{.GoVersion}}\n")
 
 	root.AddCommand(newLocalCmds(st)...)
@@ -117,11 +180,225 @@ func NewRoot(opts Options) *cobra.Command {
 	return root
 }
 
+// routeNames maps what --path accepts to a route.
+var routeNames = map[string]registry.Path{
+	"auto":       "",
+	"lan":        registry.PathLANDirect,
+	"lan-direct": registry.PathLANDirect,
+	"direct":     registry.PathLANDirect,
+	"tunnel-lan": registry.PathTunnelLAN,
+	"lan-tunnel": registry.PathTunnelLAN,
+	"tunnel-wan": registry.PathTunnelWAN,
+	"wan":        registry.PathTunnelWAN,
+	"tunnel":     registry.PathTunnelWAN,
+}
+
+// parseRoutes turns the --path flags into routes.
+func (st *state) parseRoutes(*cobra.Command, []string) error {
+	for _, group := range st.pathFlags {
+		for _, name := range strings.Split(group, ",") {
+			name = strings.ToLower(strings.TrimSpace(name))
+			p, ok := routeNames[name]
+			switch {
+			case name == "":
+				continue
+			case !ok:
+				return usageErr("unknown route %q in --path; want lan-direct, tunnel-lan or tunnel-wan", name)
+			case p != "" && !slices.Contains(st.paths, p):
+				st.paths = append(st.paths, p)
+			}
+		}
+	}
+	return nil
+}
+
+// connect is how the commands of this invocation reach devices.
+func (st *state) connect() client.ConnectOptions {
+	return client.ConnectOptions{Paths: st.paths, Offline: st.offline, NoDiscover: st.noDiscover}
+}
+
 // print writes v as indented JSON, the shape of every --json result.
 func (st *state) print(v any) error {
 	enc := json.NewEncoder(st.opts.stdout())
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// emit prints a result as JSON, or through its human renderer.
+func (st *state) emit(data any, human func(io.Writer)) error {
+	if st.json {
+		return st.print(map[string]any{"ok": true, "data": data})
+	}
+	if human != nil {
+		human(st.opts.stdout())
+	}
+	return nil
+}
+
+// failCmd prints an error for the user and keeps cobra from printing it
+// twice. What it returns makes the process exit with 1, or with a
+// command's own status when the error carries one.
+func failCmd(st *state, err error) error {
+	if err == nil || errors.Is(err, errSilent) {
+		return errSilent
+	}
+	var ee ExitError
+	if errors.As(err, &ee) {
+		return err // the command has said what it has to say
+	}
+	var ue usageError
+	if errors.As(err, &ue) {
+		if st.json {
+			st.print(map[string]any{"ok": false, "error": client.Error{Code: client.ErrInvalid, Message: ue.msg, Retryable: false}}) //nolint:errcheck // already failing
+			return errSilent
+		}
+		fmt.Fprintln(st.opts.stderr(), "tailpaw: "+ue.msg)
+		return errSilent
+	}
+	ce := client.AsError(err)
+	if st.json {
+		var extra map[string]any
+		var de *dataError
+		if errors.As(err, &de) {
+			extra = de.data
+		}
+		out := map[string]any{"ok": false, "error": ce}
+		for k, v := range extra {
+			out[k] = v
+		}
+		st.print(out) //nolint:errcheck // already failing
+		return errSilent
+	}
+	fmt.Fprintln(st.opts.stderr(), "tailpaw: "+sentence(ce.Message)+".")
+	if ce.Hint != "" {
+		fmt.Fprintln(st.opts.stderr(), ce.Hint)
+	}
+	return errSilent
+}
+
+// sentence capitalizes s for the start of a line.
+func sentence(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// ExitError carries a command's own exit status out of the command line.
+type ExitError struct{ Code int }
+
+func (e ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
+
+// ExitCode is the status a process should exit with after err.
+func ExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee ExitError
+	if errors.As(err, &ee) {
+		return ee.Code
+	}
+	return 1
+}
+
+// usageError says how a command should have been called.
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func usageErr(format string, args ...any) error {
+	return usageError{msg: fmt.Sprintf(format, args...)}
+}
+
+// openClient opens the local tool's data.
+func (st *state) openClient(discoverTimeout time.Duration) (*client.Client, error) {
+	return client.Open(client.Config{DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout})
+}
+
+// deviceName settles which device a command is about: the positional
+// argument, the --device flag, or the only paired device.
+func (st *state) deviceName(c *client.Client, args []string, flag string) (string, error) {
+	if len(args) > 0 && args[0] != "" {
+		return args[0], nil
+	}
+	if flag != "" {
+		return flag, nil
+	}
+	switch devices := c.Devices(); len(devices) {
+	case 0:
+		return "", errors.New("no device is paired yet; run `tailpaw add`")
+	case 1:
+		return devices[0].Name, nil
+	default:
+		names := make([]string, 0, len(devices))
+		for _, d := range devices {
+			names = append(names, d.Name)
+		}
+		return "", fmt.Errorf("which device? name it as an argument or with --device; paired: %s", strings.Join(names, ", "))
+	}
+}
+
+// withDevice opens a session, runs f, and closes the session.
+func (st *state) withDevice(cmd *cobra.Command, c *client.Client, name string, f func(s *client.Session) error) error {
+	s, err := c.Connect(cmd.Context(), name, st.connect())
+	if err != nil {
+		return failCmd(st, err)
+	}
+	defer s.Close()
+	return failCmd(st, f(s))
+}
+
+// readLine reads one line of input, from a person or a pipe.
+func (st *state) readLine() (string, error) {
+	line, err := bufio.NewReader(st.opts.stdin()).ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+// prompt prints a question and reads the answer. It fails when nobody is
+// there to answer rather than wait forever.
+func (st *state) prompt(question string) (string, error) {
+	if !st.interactive() {
+		return "", errors.New("there is nobody to answer: standard input is not a terminal")
+	}
+	fmt.Fprint(st.opts.stdout(), question)
+	return st.readLine()
+}
+
+// timeAgo is a short human reading of a time.
+func timeAgo(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return t.Local().Format("2006-01-02")
+	}
+}
+
+// since is a short reading of how long ago t was; "-" for a zero time.
+func since(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02d", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%dh%02d", int(d.Hours()), int(d.Minutes())%60)
+	}
 }
 
 func newVersionCmd(st *state) *cobra.Command {
@@ -136,67 +413,26 @@ func newVersionCmd(st *state) *cobra.Command {
 	}
 }
 
-func newAgentCmd(st *state) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "agent",
-		Short: "Run and manage the agent on a device",
+// redact shortens a secret so a status line does not carry it whole.
+func redact(s string) string {
+	if len(s) <= 12 {
+		return s + "…"
 	}
-	cmd.AddCommand(newAgentRunCmd(st), newAgentStatusCmd(st), newAgentPairCmd(st), newAgentDevicesCmd(st), newAgentRevokeCmd(st))
-	return cmd
+	return s[:12] + "…"
 }
 
-func newAgentRunCmd(st *state) *cobra.Command {
-	var (
-		dataDir, name string
-		sshPort       int
-	)
-	cmd := &cobra.Command{
-		Use:   "run",
-		Short: "Run the agent in the foreground",
-		Long: "Run the agent in the foreground: it serves SSH on the LAN and answers LAN discovery, and, once a pairing string has been used, through a tunnel. Stop it with Ctrl-C.\n\n" +
-			"The first key that connects through a tunnel is enrolled without ceremony; over the LAN, a key needs a pairing code from `tailpaw agent pair`.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := dataDir
-			if dir == "" {
-				dir = st.opts.agentDir()
-			}
-			agentLogf := func(format string, args ...any) {
-				fmt.Fprintf(st.opts.stderr(), format+"\n", args...)
-			}
-			a, err := agent.New(agent.Config{
-				DataDir: dir, Name: name, Version: st.opts.Version, SSHPort: sshPort, DiscoverPort: 47474,
-				Logf: agentLogf,
-			})
-			if err != nil {
-				return failCmd(st, err)
-			}
-			out := st.opts.stdout()
-			fmt.Fprintf(out, "Tailpaw agent %q, data in %s\n", a.Name(), dir)
-			if sshPort > 0 {
-				fmt.Fprintf(out, "Direct SSH on the LAN: port %d\n", sshPort)
-			}
-			if a.ClientCount() == 0 {
-				fmt.Fprintln(out, "No client has paired yet: the first key to connect through a tunnel is enrolled.")
-			}
-			fmt.Fprintln(out, "Press Ctrl-C to stop.")
-			return failCmd(st, a.Run(cmd.Context()))
-		},
+// dataDir is the agent's data directory as its commands take it: the
+// flag's value, or the default.
+func (st *state) dataDir(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
 	}
-	f := cmd.Flags()
-	f.StringVar(&dataDir, "data-dir", "", "where the agent keeps its data (default "+st.opts.agentDir()+")")
-	f.StringVar(&name, "name", "", "the device's name (default: the host name)")
-	f.IntVar(&sshPort, "ssh-port", 47474, "TCP port for direct SSH on the LAN; -1 turns the listener off")
-	return cmd
+	return st.opts.agentDir()
 }
 
 // control connects to the agent that runs with this data directory.
 func (st *state) control(dataDir string) (*protocol.Conn, func(), error) {
-	dir := dataDir
-	if dir == "" {
-		dir = st.opts.agentDir()
-	}
-	conn, err := agent.DialControl(dir)
+	conn, err := agent.DialControl(st.dataDir(dataDir))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -210,151 +446,4 @@ func call[Req, Res any](ctx context.Context, conn *protocol.Conn, method string,
 	var res Res
 	err := conn.Call(ctx, method, req, &res)
 	return res, err
-}
-
-func newAgentStatusCmd(st *state) *cobra.Command {
-	var dataDir string
-	cmd := &cobra.Command{
-		Use:   "status",
-		Short: "Show the running agent's state",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			conn, done, err := st.control(dataDir)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			defer done()
-			status, err := call[protocol.PingRequest, agent.ControlStatus](cmd.Context(), conn, agent.MethodAgentStatus, protocol.PingRequest{})
-			if err != nil {
-				return failCmd(st, err)
-			}
-			return st.emit(status, func(w io.Writer) {
-				fmt.Fprintf(w, "Agent %q (version %s), data in %s\n", status.Name, status.Version, status.DataDir)
-				if status.SSHAddr != "" {
-					fmt.Fprintf(w, "  direct SSH:  %s\n", status.SSHAddr)
-				}
-				fmt.Fprintf(w, "  host key:    %s\n", status.HostKey)
-				fmt.Fprintf(w, "  LAN mode:    %s\n", status.Device.LAN.LANMode)
-				if status.Device.Tunnel.WANAddr != "" {
-					fmt.Fprintf(w, "  tunnel:      %s (ready: %v)\n", redact(status.Device.Tunnel.WANAddr), status.Device.Tunnel.WANReady)
-				} else {
-					fmt.Fprintln(w, "  tunnel:      none")
-				}
-				fmt.Fprintf(w, "  clients:     %d\n", len(status.Clients))
-				if status.Pairing.WindowOpen {
-					fmt.Fprintf(w, "  pairing:     open until %s\n", status.Pairing.WindowUntil.Local().Format(time.RFC3339))
-				} else {
-					fmt.Fprintln(w, "  pairing:     closed")
-				}
-			})
-		},
-	}
-	cmd.Flags().StringVar(&dataDir, "data-dir", "", "where the agent keeps its data (default "+st.opts.agentDir()+")")
-	return cmd
-}
-
-func newAgentPairCmd(st *state) *cobra.Command {
-	var (
-		dataDir string
-		minutes int
-	)
-	cmd := &cobra.Command{
-		Use:   "pair",
-		Short: "Let another client enroll over the LAN",
-		Long: "Open a pairing window during which a client on the LAN can enroll its\n" +
-			"key with the code printed here. The code works once and stops working\n" +
-			"after five wrong guesses.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			conn, done, err := st.control(dataDir)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			defer done()
-			res, err := call[agent.ControlPairRequest, agent.ControlPairResult](cmd.Context(), conn, agent.MethodAgentPair, agent.ControlPairRequest{Minutes: minutes})
-			if err != nil {
-				return failCmd(st, err)
-			}
-			return st.emit(res, func(w io.Writer) {
-				fmt.Fprintf(w, "Pairing code: %s\n", res.Code)
-				fmt.Fprintf(w, "On the client, within %s:\n\n  tailpaw add --lan\n\n", time.Until(res.CodeExpiresAt).Round(time.Second))
-			})
-		},
-	}
-	cmd.Flags().StringVar(&dataDir, "data-dir", "", "where the agent keeps its data (default "+st.opts.agentDir()+")")
-	cmd.Flags().IntVar(&minutes, "minutes", 10, "how long the window stays open (1–60)")
-	return cmd
-}
-
-func newAgentDevicesCmd(st *state) *cobra.Command {
-	var dataDir string
-	cmd := &cobra.Command{
-		Use:     "devices",
-		Aliases: []string{"clients"},
-		Short:   "List the clients allowed to connect",
-		Args:    cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			conn, done, err := st.control(dataDir)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			defer done()
-			res, err := call[agent.ControlClientsRequest, agent.ControlClientsResult](cmd.Context(), conn, agent.MethodAgentClients, agent.ControlClientsRequest{})
-			if err != nil {
-				return failCmd(st, err)
-			}
-			return st.emit(res.Clients, func(w io.Writer) {
-				if len(res.Clients) == 0 {
-					fmt.Fprintln(w, "No client has enrolled yet.")
-					return
-				}
-				for _, c := range res.Clients {
-					fmt.Fprintf(w, "%-16s %s  (enrolled %s via %s)\n", c.Name, c.Fingerprint, c.Created.Local().Format("2006-01-02 15:04"), c.Via)
-				}
-			})
-		},
-	}
-	cmd.Flags().StringVar(&dataDir, "data-dir", "", "where the agent keeps its data (default "+st.opts.agentDir()+")")
-	return cmd
-}
-
-func newAgentRevokeCmd(st *state) *cobra.Command {
-	var dataDir string
-	cmd := &cobra.Command{
-		Use:   "revoke <name|fingerprint>",
-		Short: "Stop a client from connecting again",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			conn, done, err := st.control(dataDir)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			defer done()
-			req := agent.ControlRevokeRequest{Name: args[0]}
-			if strings.HasPrefix(args[0], "SHA256:") {
-				req = agent.ControlRevokeRequest{Fingerprint: args[0]}
-			}
-			res, err := call[agent.ControlRevokeRequest, agent.ControlRevokeResult](cmd.Context(), conn, agent.MethodAgentRevoke, req)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			return st.emit(res, func(w io.Writer) {
-				if res.Revoked {
-					fmt.Fprintf(w, "Revoked %s (%s).\n", res.Client.Name, res.Client.Fingerprint)
-				} else {
-					fmt.Fprintln(w, "Nothing to revoke.")
-				}
-			})
-		},
-	}
-	cmd.Flags().StringVar(&dataDir, "data-dir", "", "where the agent keeps its data (default "+st.opts.agentDir()+")")
-	return cmd
-}
-
-// redact shortens a secret so a status line does not carry it whole.
-func redact(s string) string {
-	if len(s) <= 12 {
-		return s + "…"
-	}
-	return s[:12] + "…"
 }

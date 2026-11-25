@@ -76,8 +76,8 @@ type Device struct {
 // BaseAddr is an address of the device's tunnel identity: through the
 // public relay when it has one, else through the embedded one. Both carry
 // the same keys and pre-shared key, which is what a client needs to build
-// an address through any relay. It is empty when the registry knows of no
-// tunnel to the device, which is never the case for a stored device.
+// an address through any relay. It is empty for a device that serves no
+// relay, which is reached over the LAN alone.
 func (d Device) BaseAddr() string {
 	if d.WANAddr != "" {
 		return d.WANAddr
@@ -194,8 +194,12 @@ func (r *Registry) ByID(id string) (Device, bool) {
 }
 
 // Put adds d or replaces the device of the same name. d must have a usable
-// name, a host key and an address, and its ID must belong to no other
-// device; an empty ID takes no part in that check.
+// name and a host key, and its ID must belong to no other device; an empty
+// ID takes no part in that check.
+//
+// It need not have a tunnel address. A device that serves neither relay
+// has none, and is reached over the LAN only: a registry entry without an
+// address is such a device, not a broken one.
 //
 // The entry is stored as given, except for PairedAt, which an existing
 // device keeps and a new one gets from the clock. Everything else the old
@@ -206,9 +210,6 @@ func (r *Registry) Put(d Device) error {
 	}
 	if d.HostKey == "" {
 		return fmt.Errorf("registry: device %q has no host key", d.Name)
-	}
-	if d.BaseAddr() == "" {
-		return fmt.Errorf("registry: device %q has no address", d.Name)
 	}
 	d = clone(d)
 	r.mu.Lock()

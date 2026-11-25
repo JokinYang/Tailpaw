@@ -1,11 +1,10 @@
 package cli
 
 import (
-	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -22,138 +21,47 @@ func newLocalCmds(st *state) []*cobra.Command {
 	return []*cobra.Command{
 		newDevicesCmd(st), newDiscoverCmd(st), newAddCmd(st), newRemoveCmd(st), newInfoCmd(st), newPingCmd(st),
 		newExecCmd(st), newStartCmd(st), newTasksCmd(st), newOutputCmd(st), newKillCmd(st),
-		newLsCmd(st), newCatCmd(st), newPutCmd(st), newGetCmd(st), newForwardCmd(st),
+		newLsCmd(st), newCatCmd(st), newPutCmd(st), newGetCmd(st), newForwardCmd(st), newSSHCmd(st),
 	}
 }
 
-// ExitError carries a command's own exit status out of the command line.
-type ExitError struct{ Code int }
-
-func (e ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
-
-// ExitCode is the status a process should exit with after err.
-func ExitCode(err error) int {
-	if err == nil {
-		return 0
+// withNamedDevice settles which device a command is about, opens a
+// session to it, runs f and closes the session. It is the body of every
+// command that does one thing to one device.
+func (st *state) withNamedDevice(cmd *cobra.Command, args []string, flag string, f func(c *client.Client, s *client.Session) error) error {
+	c, err := st.openClient(0)
+	if err != nil {
+		return failCmd(st, err)
 	}
-	var ee ExitError
-	if errors.As(err, &ee) {
-		return ee.Code
+	name, err := st.deviceName(c, args, flag)
+	if err != nil {
+		return failCmd(st, err)
 	}
-	return 1
-}
-
-// openClient opens the local tool's data.
-func (st *state) openClient(timeout time.Duration) (*client.Client, error) {
-	return client.Open(client.Config{DataDir: st.opts.clientDir(), DiscoverTimeout: timeout})
-}
-
-// emit prints a result as JSON, or through its human renderer.
-func (st *state) emit(data any, human func(w io.Writer)) error {
-	if st.json {
-		return st.print(map[string]any{"ok": true, "data": data})
-	}
-	if human != nil {
-		human(st.opts.stdout())
-	}
-	return nil
-}
-
-// failCmd prints an error for the user and keeps cobra from printing it twice.
-func failCmd(st *state, err error) error {
-	if err == nil || errors.Is(err, errSilent) {
-		return errSilent
-	}
-	var ce *client.Error
-	if !errors.As(err, &ce) {
-		ce = client.AsError(err)
-	}
-	if st.json {
-		st.print(map[string]any{"ok": false, "error": ce}) //nolint:errcheck // already failing
-		return errSilent
-	}
-	msg := "tailpaw: " + ce.Message
-	if ce.Hint != "" {
-		msg += "\n" + ce.Hint
-	}
-	fmt.Fprintln(st.opts.stderr(), msg)
-	return errSilent
-}
-
-// deviceName settles which device a command is about: the positional
-// argument, the --device flag, or the only paired device.
-func (st *state) deviceName(c *client.Client, args []string, flag string) (string, error) {
-	if len(args) > 0 && args[0] != "" {
-		return args[0], nil
-	}
-	if flag != "" {
-		return flag, nil
-	}
-	switch devices := c.Devices(); len(devices) {
-	case 0:
-		return "", errors.New("no device is paired yet; run `tailpaw add`")
-	case 1:
-		return devices[0].Name, nil
-	default:
-		return "", errors.New("which device? name it, or pass --device")
-	}
-}
-
-// withDevice opens a session, runs f, and closes the session.
-func (st *state) withDevice(cmd *cobra.Command, c *client.Client, name string, f func(s *client.Session) error) error {
-	s, err := c.Connect(cmd.Context(), name, client.ConnectOptions{})
+	s, err := c.Connect(cmd.Context(), name, st.connect())
 	if err != nil {
 		return failCmd(st, err)
 	}
 	defer s.Close()
-	return f(s)
-}
-
-// timeAgo is a short human reading of a time.
-func timeAgo(t time.Time) string {
-	if t.IsZero() {
-		return "never"
-	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds ago", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	default:
-		return t.Local().Format("2006-01-02")
-	}
-}
-
-// printDeviceInfo renders a device's description for a person.
-func printDeviceInfo(w io.Writer, info protocol.DeviceInfo) {
-	fmt.Fprintf(w, "%s: %s/%s, agent %s\n", info.Name, info.OS, info.Arch, info.Version)
-	fmt.Fprintf(w, "  host key:  %s\n", info.HostKey)
-	fmt.Fprintf(w, "  shells:    %s (also: %s)\n", info.Shells.Default, strings.Join(info.Shells.Available, ", "))
-	fmt.Fprintf(w, "  user:      %s at %s\n", info.User, info.Home)
-	fmt.Fprintf(w, "  LAN mode:  %s, ssh port %d\n", info.LAN.LANMode, info.LAN.SSHPort)
-	fmt.Fprintf(w, "  limits:    %d tasks at once, default timeout %s\n",
-		info.Limits.MaxRunning, time.Duration(info.Limits.DefaultTimeoutS*float64(time.Second)).Round(time.Second))
+	return failCmd(st, f(c, s))
 }
 
 func newDevicesCmd(st *state) *cobra.Command {
 	return &cobra.Command{
 		Use:   "devices",
-		Short: "List paired devices",
+		Short: "List the paired devices",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := st.openClient(0)
 			if err != nil {
 				return failCmd(st, err)
 			}
-			devices := c.Devices()
-			return st.emit(devices, func(w io.Writer) {
+			devices := c.DeviceViews()
+			return failCmd(st, st.emit(devices, func(w io.Writer) {
 				if len(devices) == 0 {
 					fmt.Fprintln(w, "No device is paired yet. Pair one with `tailpaw add`.")
 					return
 				}
+				fmt.Fprintf(w, "%-16s %-12s %-24s %-9s %-11s %s\n", "DEVICE", "LAST ROUTE", "LAN ADDRESSES", "SSH PORT", "REACHABLE", "LAST CONTACT")
 				for _, d := range devices {
 					lan := strings.Join(d.LANIPs, ",")
 					if lan == "" {
@@ -163,10 +71,14 @@ func newDevicesCmd(st *state) *cobra.Command {
 					if path == "" {
 						path = "-"
 					}
-					fmt.Fprintf(w, "%-16s via %-10s LAN %-15s ssh port %-5d last contact %s\n",
-						d.Name, path, lan, d.SSHPort, timeAgo(d.LastOK))
+					where := "on its LAN"
+					if d.PublicRelay {
+						where = "anywhere"
+					}
+					fmt.Fprintf(w, "%-16s %-12s %-24s %-9d %-11s %s\n", d.Name, path, lan, d.SSHPort, where, timeAgo(d.LastOK))
 				}
-			})
+				fmt.Fprintln(w, "\nA device is reached by whichever route answers first; LAST ROUTE is the one that did.")
+			}))
 		},
 	}
 }
@@ -175,8 +87,12 @@ func newDiscoverCmd(st *state) *cobra.Command {
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "discover",
-		Short: "Find agents on this LAN",
-		Args:  cobra.NoArgs,
+		Short: "Find devices on this LAN",
+		Long: "Find Tailpaw devices on this network by asking, and say which of them this tool is\n" +
+			"paired with. A device that is accepting pairings can be paired here and now with\n" +
+			"`tailpaw add --lan`. Broadcasts reach one network only; beyond it, this finds the\n" +
+			"devices it is paired with at the addresses it remembers.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := st.openClient(timeout)
 			if err != nil {
@@ -186,24 +102,30 @@ func newDiscoverCmd(st *state) *cobra.Command {
 			if err != nil {
 				return failCmd(st, err)
 			}
-			return st.emit(found, func(w io.Writer) {
+			sort.Slice(found, func(i, j int) bool { return found[i].Device.Name < found[j].Device.Name })
+			return failCmd(st, st.emit(found, func(w io.Writer) {
 				if len(found) == 0 {
-					fmt.Fprintln(w, "No agent found on this LAN. Is the agent running (`tailpaw agent run`), and is UDP 47474 let through?")
+					fmt.Fprintln(w, "No device answered. Is the agent running on it (`tailpaw agent run`), and is UDP 47474 let through?")
 					return
 				}
-				sort.Slice(found, func(i, j int) bool { return found[i].Device.Name < found[j].Device.Name })
 				for _, f := range found {
 					state := "not paired"
 					if f.PairedAs != "" {
-						state = "paired as " + f.PairedAs
+						state = "paired"
 					}
 					if f.Device.Pairing && f.PairedAs == "" {
 						state += ", accepting pairings"
 					}
-					fmt.Fprintf(w, "%-16s %-8s %-15s ssh port %-5d %s\n",
+					fmt.Fprintf(w, "%-16s %-8s %-16s ssh port %-5d %s\n",
 						f.Device.Name, f.Device.OS, f.Source.Addr(), f.Device.SSH, state)
 				}
-			})
+				for _, f := range found {
+					if f.Device.Pairing && f.PairedAs == "" {
+						fmt.Fprintf(w, "\nPair with %s: `tailpaw add --lan --device %s`.\n", f.Device.Name, f.Device.Name)
+						break
+					}
+				}
+			}))
 		},
 	}
 	cmd.Flags().DurationVar(&timeout, "timeout", 0, "how long to listen for answers (default 1.5s)")
@@ -212,106 +134,176 @@ func newDiscoverCmd(st *state) *cobra.Command {
 
 func newAddCmd(st *state) *cobra.Command {
 	var (
-		lan, fromStdin bool
-		code, name     string
-		pick           string
+		lan, fromStdin, noCheck bool
+		code, name, pick        string
 	)
 	cmd := &cobra.Command{
-		Use:   "add [pairing string | --lan | --stdin]",
+		Use:   "add [pairing string | --lan]",
 		Short: "Pair a device",
 		Long: "Pair a device, so that this tool can reach it afterwards.\n\n" +
-			"With the pairing string the device prints (or encodes in its QR code):\n" +
-			"  tailpaw add 'tailpaw://v1?…'   or   tailpaw add --stdin\n" +
-			"The string is a credential. Pasting it on the command line puts it in the\n" +
-			"shell history, so --stdin is the safer form.\n\n" +
-			"On the LAN: tailpaw add --lan. It finds the agents that are accepting\n" +
-			"pairings and asks for the code `tailpaw agent pair` showed on the device.\n" +
-			"Before typing the code, check that the key printed here is the one the\n" +
-			"device shows.",
+			"From anywhere, with the pairing string the device shows in `tailpaw agent pair`\n" +
+			"(also as a QR code there):\n\n" +
+			"  tailpaw add 'tailpaw://v1?…'    or    tailpaw add --stdin\n\n" +
+			"The string is a credential: whoever holds it can reach the device. On the\n" +
+			"command line it lands in the shell history, so --stdin is the safer form.\n\n" +
+			"On the device's own LAN, without a pairing string:\n\n" +
+			"  tailpaw add --lan\n\n" +
+			"It finds the devices that are accepting pairings and asks for the code\n" +
+			"`tailpaw agent pair` showed on the device. This tool prints its key here; the\n" +
+			"device shows the same key. Compare the two, and approve it on the device only\n" +
+			"when they match.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := st.openClient(0)
 			if err != nil {
 				return failCmd(st, err)
 			}
-			if lan {
-				return st.addLAN(cmd, c, pick, code, name)
-			}
-			var pairingString string
+			var d registry.Device
 			switch {
+			case lan:
+				if d, err = st.addLAN(cmd, c, pick, code, name); err != nil {
+					return failCmd(st, err)
+				}
 			case len(args) == 1:
-				pairingString = args[0]
+				if d, err = c.AddDevice(args[0]); err != nil {
+					return failCmd(st, err)
+				}
 			default:
+				if !fromStdin && !st.interactive() {
+					return failCmd(st, errors.New("give the pairing string as an argument, or through --stdin"))
+				}
 				if !fromStdin {
 					fmt.Fprint(st.opts.stdout(), "Paste the pairing string, then press Enter:\n")
 				}
-				line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-				if err != nil && strings.TrimSpace(line) == "" {
+				line, err := st.readLine()
+				if err != nil {
 					return failCmd(st, errors.New("no pairing string was given"))
 				}
-				pairingString = strings.TrimSpace(line)
+				if d, err = c.AddDevice(line); err != nil {
+					return failCmd(st, err)
+				}
 			}
-			d, err := c.AddDevice(pairingString)
-			if err != nil {
-				return failCmd(st, err)
+			if noCheck {
+				return failCmd(st, st.emit(client.View(d), func(w io.Writer) {
+					fmt.Fprintf(w, "Paired %q.\n", d.Name)
+				}))
 			}
-			return st.emit(d, func(w io.Writer) {
-				fmt.Fprintf(w, "Paired %q. Check that it is reachable with `tailpaw info %s`.\n", d.Name, d.Name)
-			})
+			reach := st.reachable(cmd, c, d.Name)
+			return failCmd(st, st.emit(reach, func(w io.Writer) {
+				fmt.Fprintf(w, "Paired %q. ", d.Name)
+				switch {
+				case reach.Reachable:
+					fmt.Fprintf(w, "It answers over %s: try `tailpaw info %s`.\n", reach.Route, d.Name)
+				case reach.ReachError != "":
+					fmt.Fprintf(w, "It does not answer yet: %s.\n", reach.ReachError)
+					if reach.ReachHint != "" {
+						fmt.Fprintf(w, "%s\n", reach.ReachHint)
+					}
+				default:
+					fmt.Fprintf(w, "Check that it is reachable with `tailpaw info %s`.\n", d.Name)
+				}
+			}))
 		},
 	}
 	f := cmd.Flags()
-	f.BoolVar(&lan, "lan", false, "pair an agent found on this LAN with a pairing code")
+	f.BoolVar(&lan, "lan", false, "pair a device found on this LAN with its pairing code")
 	f.BoolVar(&fromStdin, "stdin", false, "read the pairing string from standard input")
+	f.BoolVar(&noCheck, "no-check", false, "do not try to reach the device after pairing")
 	f.StringVar(&code, "code", "", "with --lan: the pairing code (asked for when omitted)")
-	f.StringVar(&name, "name", "", "what the device calls this tool (default: this computer's name)")
-	f.StringVar(&pick, "device", "", "with --lan: the name or id of the agent to pair with")
+	f.StringVar(&name, "name", "", "with --lan: what the device calls this tool (default: this computer's name)")
+	f.StringVarP(&pick, "device", "d", "", "with --lan: the name or id of the device to pair with")
 	return cmd
 }
 
-// addLAN pairs with an agent on the LAN.
-func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name string) error {
+// reach is what came of trying to reach a device right after pairing it.
+type reach struct {
+	client.DeviceView
+	// Reachable says the device answered at once. One that did not is
+	// still paired: it may simply be off, or on another network.
+	Reachable  bool   `json:"reachable"`
+	Route      string `json:"route,omitempty"`
+	ReachError string `json:"reach_error,omitempty"`
+	ReachHint  string `json:"reach_hint,omitempty"`
+}
+
+// reachable tries to reach a device once, briefly: long enough to say how
+// it answers when it is up, and not as long as a tunnel's whole budget
+// when it is not.
+func (st *state) reachable(cmd *cobra.Command, c *client.Client, name string) reach {
+	r := reach{DeviceView: client.View(mustDevice(c, name))}
+	ctx, cancel := context.WithTimeout(cmd.Context(), 8*time.Second)
+	defer cancel()
+	s, err := c.Connect(ctx, name, st.connect())
+	if err != nil {
+		if e := client.AsError(err); e != nil {
+			r.ReachError, r.ReachHint = e.Message, e.Hint
+		}
+		return r
+	}
+	r.Reachable, r.Route = true, string(s.Path())
+	s.Close()
+	return r
+}
+
+// mustDevice is the registry's entry for a device that was just stored.
+func mustDevice(c *client.Client, name string) registry.Device {
+	d, _ := c.Device(name)
+	return d
+}
+
+// addLAN pairs with a device on this LAN.
+func (st *state) addLAN(cmd *cobra.Command, c *client.Client, pick, code, name string) (registry.Device, error) {
+	// This computer's key is what the device will show its operator; the
+	// person here compares the two before the key is approved there.
+	fmt.Fprintf(st.opts.stdout(), "This computer's key: %s\n", c.Fingerprint())
+	fmt.Fprintf(st.opts.stdout(), "The device shows the same key when it is asked. Approve it there only if the two match.\n\n")
 	found, err := c.Discover(cmd.Context())
 	if err != nil {
-		return failCmd(st, err)
+		return registry.Device{}, err
 	}
-	var open []client.Discovered
+	var open, silent []client.Discovered
 	for _, f := range found {
+		if f.PairedAs != "" {
+			continue // already paired with this one
+		}
 		if !f.Device.Pairing {
+			silent = append(silent, f)
 			continue
 		}
 		if pick == "" || f.Device.Name == pick || f.Device.ID == pick {
 			open = append(open, f)
 		}
 	}
-	if len(open) == 0 {
-		return failCmd(st, errors.New("no agent on this LAN is accepting pairings; run `tailpaw agent pair` on the device"))
-	}
-	if len(open) > 1 {
-		var names []string
-		for _, f := range open {
-			names = append(names, f.Device.Name)
+	var names func([]client.Discovered) string
+	names = func(ds []client.Discovered) string {
+		out := make([]string, 0, len(ds))
+		for _, f := range ds {
+			out = append(out, f.Device.Name)
 		}
-		return failCmd(st, fmt.Errorf("several agents accept pairings (%s); choose one with --device", strings.Join(names, ", ")))
+		return strings.Join(out, ", ")
+	}
+	switch {
+	case pick != "" && len(open) == 0:
+		if len(silent) > 0 {
+			return registry.Device{}, fmt.Errorf("%s is found on this LAN but is not accepting pairings; on it, run `tailpaw agent pair`", names(silent))
+		}
+		return registry.Device{}, errors.New("no device by that name is answering on this LAN")
+	case len(open) == 0 && len(silent) > 0:
+		return registry.Device{}, fmt.Errorf("the devices found here (%s) are not accepting pairings; on the device, run `tailpaw agent pair`", names(silent))
+	case len(open) == 0:
+		return registry.Device{}, errors.New("no device answered on this LAN; on it, run `tailpaw agent run` and `tailpaw agent pair`")
+	case len(open) > 1:
+		return registry.Device{}, fmt.Errorf("several devices are accepting pairings (%s); choose one with --device", names(open))
 	}
 	target := open[0]
-	out := st.opts.stdout()
-	fmt.Fprintf(out, "Device %q at %s shows this key:\n  %s\n", target.Device.Name, target.Source.Addr(), target.Device.HK)
+	fmt.Fprintf(st.opts.stdout(), "Device %q at %s:\n", target.Device.Name, target.Source.Addr())
 	if code == "" {
-		fmt.Fprint(out, "Pairing code: ")
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil && strings.TrimSpace(line) == "" {
-			return failCmd(st, errors.New("no pairing code was given"))
+		var err error
+		if code, err = st.prompt("Pairing code (shown by `tailpaw agent pair` on the device): "); err != nil {
+			return registry.Device{}, errors.New("give the pairing code with --code, or run in a terminal to be asked for it")
 		}
-		code = strings.TrimSpace(line)
 	}
-	d, err := c.PairLAN(cmd.Context(), target, code, name)
-	if err != nil {
-		return failCmd(st, err)
-	}
-	return st.emit(d, func(w io.Writer) {
-		fmt.Fprintf(w, "Paired %q. Try `tailpaw info %s`.\n", d.Name, d.Name)
-	})
+	return c.PairLAN(cmd.Context(), target, code, name)
 }
 
 func newRemoveCmd(st *state) *cobra.Command {
@@ -327,9 +319,9 @@ func newRemoveCmd(st *state) *cobra.Command {
 			if err := c.RemoveDevice(args[0]); err != nil {
 				return failCmd(st, err)
 			}
-			return st.emit(map[string]string{"removed": args[0]}, func(w io.Writer) {
-				fmt.Fprintf(w, "Forgot %q. The device still knows this tool's key; revoke it there with `tailpaw agent revoke`.\n", args[0])
-			})
+			return failCmd(st, st.emit(map[string]string{"removed": args[0]}, func(w io.Writer) {
+				fmt.Fprintf(w, "Forgot %q. The device still knows this tool's key: revoke it there with `tailpaw agent revoke`.\n", args[0])
+			}))
 		},
 	}
 }
@@ -338,63 +330,91 @@ func newInfoCmd(st *state) *cobra.Command {
 	var flag string
 	cmd := &cobra.Command{
 		Use:   "info [device]",
-		Short: "Describe a device: platform, shells, limits, reachability",
-		Args:  cobra.MaximumNArgs(1),
+		Short: "Describe a device: platform, shells, limits, how it is reached",
+		Long: "Describe a device. Call this before running commands on it: the shell differs\n" +
+			"between devices (PowerShell or cmd on Windows, sh elsewhere), and this says\n" +
+			"which one a command is written for, along with the limits the device enforces.",
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := st.openClient(0)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			name, err := st.deviceName(c, args, flag)
-			if err != nil {
-				return failCmd(st, err)
-			}
 			var info protocol.DeviceInfo
-			err = st.withDevice(cmd, c, name, func(s *client.Session) error {
+			err := st.withNamedDevice(cmd, args, flag, func(_ *client.Client, s *client.Session) error {
 				var err error
 				info, err = s.Info(cmd.Context())
 				return err
 			})
 			if err != nil {
-				return failCmd(st, err)
+				return err
 			}
-			return st.emit(info, func(w io.Writer) { printDeviceInfo(w, info) })
+			return failCmd(st, st.emit(client.WithoutSecrets(info), func(w io.Writer) { printDeviceInfo(w, info) }))
 		},
 	}
-	cmd.Flags().StringVarP(&flag, "device", "d", "", "the device, when not given as an argument")
+	cmd.Flags().StringVarP(&flag, "device", "d", "", "the device, when it is not given as an argument")
 	return cmd
+}
+
+// pingResult is one device's answer.
+type pingResult struct {
+	Device string `json:"device"`
+	Route  string `json:"route"`
+	RTTMS  int64  `json:"rtt_ms"`
 }
 
 func newPingCmd(st *state) *cobra.Command {
 	var flag string
 	cmd := &cobra.Command{
 		Use:   "ping [device]",
-		Short: "Check that a device is reachable",
+		Short: "Check that a device is reachable, and say over which route",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := st.openClient(0)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			name, err := st.deviceName(c, args, flag)
-			if err != nil {
-				return failCmd(st, err)
-			}
-			var rtt time.Duration
-			var path registry.Path
-			err = st.withDevice(cmd, c, name, func(s *client.Session) error {
-				rtt, path = s.RTT(), s.Path()
+			var res pingResult
+			err := st.withNamedDevice(cmd, args, flag, func(_ *client.Client, s *client.Session) error {
+				res = pingResult{Device: s.Device().Name, Route: string(s.Path()), RTTMS: s.RTT().Milliseconds()}
 				return nil
 			})
 			if err != nil {
-				return failCmd(st, err)
+				return err
 			}
-			data := map[string]any{"device": name, "path": path, "rtt_ms": rtt.Milliseconds()}
-			return st.emit(data, func(w io.Writer) {
-				fmt.Fprintf(w, "%s reachable over %s in %s.\n", name, path, rtt.Round(time.Millisecond))
-			})
+			return failCmd(st, st.emit(res, func(w io.Writer) {
+				fmt.Fprintf(w, "%s answers over %s in %d ms.\n", res.Device, res.Route, res.RTTMS)
+			}))
 		},
 	}
-	cmd.Flags().StringVarP(&flag, "device", "d", "", "the device, when not given as an argument")
+	cmd.Flags().StringVarP(&flag, "device", "d", "", "the device, when it is not given as an argument")
 	return cmd
+}
+
+// printDeviceInfo renders a device's description for a person.
+func printDeviceInfo(w io.Writer, info protocol.DeviceInfo) {
+	fmt.Fprintf(w, "%s: %s/%s, agent %s\n", info.Name, info.OS, info.Arch, info.Version)
+	fmt.Fprintf(w, "  host key:    %s\n", info.HostKey)
+	fmt.Fprintf(w, "  shells:      %s (also: %s)\n", info.Shells.Default, strings.Join(info.Shells.Available, ", "))
+	fmt.Fprintf(w, "  user:        %s at %s\n", info.User, info.Home)
+	fmt.Fprintf(w, "  LAN:         %s, ssh port %d\n", describeLANMode(info.LAN.LANMode), info.LAN.SSHPort)
+	fmt.Fprintf(w, "  tunnel:      %s\n", describeTunnel(info.Tunnel))
+	fmt.Fprintf(w, "  limits:      %d tasks at once, default timeout %s, %d KiB of output per stream inline\n",
+		info.Limits.MaxRunning, time.Duration(info.Limits.DefaultTimeoutS*float64(time.Second)).Round(time.Second), info.Limits.MaxInlineBytes>>10)
+}
+
+func describeLANMode(mode string) string {
+	switch mode {
+	case protocol.LANModeBoth:
+		return "SSH directly, or through the device's own relay"
+	case protocol.LANModeDirect:
+		return "SSH directly"
+	case protocol.LANModeTunnel:
+		return "through the device's own relay"
+	}
+	return "not on a LAN"
+}
+
+func describeTunnel(t protocol.TunnelInfo) string {
+	switch {
+	case t.WANAddr != "" && t.WANReady:
+		return "public relay, ready (reachable from other networks)"
+	case t.WANAddr != "":
+		return "public relay chosen, not connected yet"
+	case t.WANError != "":
+		return "none: " + t.WANError
+	}
+	return "none"
 }

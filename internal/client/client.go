@@ -75,6 +75,10 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Cause }
 
+// ErrClosed is what a terminal's methods return once its session has
+// ended. AsError turns it into an error with the code ErrRemote.
+var ErrClosed = errors.New("client: the terminal session has ended")
+
 // fail builds an Error.
 func fail(code, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
@@ -408,13 +412,14 @@ func (c *Client) Connect(ctx context.Context, name string, opt ConnectOptions) (
 	return s, nil
 }
 
-// validateDevice reports a registry entry that could never be reached.
+// validateDevice reports a registry entry that no route could ever take.
 func validateDevice(d registry.Device) error {
 	switch {
 	case d.SSHPort < 0 || d.SSHPort > 65535:
 		return fail(ErrInvalid, "device %q has no valid SSH port; pair it again", d.Name)
-	case d.BaseAddr() == "":
-		return fail(ErrInvalid, "device %q has no address; pair it again", d.Name)
+	case d.SSHPort == 0 && d.BaseAddr() == "":
+		// A device that serves neither SSH on the LAN nor any relay.
+		return fail(ErrInvalid, "device %q serves neither SSH on its LAN nor a relay; pair it again", d.Name)
 	}
 	return nil
 }
@@ -483,11 +488,7 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel() // ends whichever routes are still running
 
-	type outcome struct {
-		route
-		s   *Session
-		err error
-	}
+	type outcome = raceOutcome
 	outcomes := make(chan outcome, len(routes)) // a route never waits to report
 	hasDirect := slices.ContainsFunc(routes, func(r route) bool { return r.path == registry.PathLANDirect })
 	for _, rt := range routes {
@@ -514,18 +515,21 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 			if best == nil || moreTelling(o.err, best) {
 				best = o.err
 			}
+			if AsError(o.err).Code == ErrAuthFailed && failed < len(routes) {
+				// The device itself said no. It can only have said so once
+				// it proved its host key, so it is the device, and no
+				// other route to it will answer any differently. There is
+				// no point in letting the tunnels run out their budgets,
+				// which is seconds an agent would wait for each call.
+				drainOutcomes(outcomes, len(routes)-failed)
+				return nil, attempts, best
+			}
 			continue
 		}
 		if failed < len(routes) {
 			// The rest end on their own once raceCtx does. A second
 			// session that was already on its way is closed, not left open.
-			go func(remaining int) {
-				for ; remaining > 0; remaining-- {
-					if o := <-outcomes; o.s != nil {
-						o.s.Close()
-					}
-				}
-			}(len(routes) - failed)
+			go drainOutcomes(outcomes, len(routes)-failed)
 		}
 		return o.s, attempts, nil
 	}
@@ -534,6 +538,24 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 		return nil, attempts, AsError(ctx.Err())
 	}
 	return nil, attempts, best
+}
+
+// drainOutcomes takes the outcomes of the routes that are still running,
+// which end once the race does, and closes any session that was already
+// on its way.
+func drainOutcomes(outcomes <-chan raceOutcome, remaining int) {
+	for ; remaining > 0; remaining-- {
+		if o := <-outcomes; o.s != nil {
+			o.s.Close()
+		}
+	}
+}
+
+// raceOutcome is how one route came out.
+type raceOutcome struct {
+	route
+	s   *Session
+	err error
 }
 
 // delay is how long a route waits before it is started: none for SSH over
@@ -567,16 +589,14 @@ func budget(p registry.Path) time.Duration {
 }
 
 // display is the route's address as an error may show it: a LAN address
-// as it is, a tunnel address by its beginning only, since it holds the
-// device's pre-shared key.
+// as it is. A tunnel address is not shown at all, not even its beginning:
+// it holds the device's pre-shared key, and the route's name says as much
+// about it as a reader needs.
 func (r route) display() string {
 	if r.path == registry.PathLANDirect {
 		return r.addr
 	}
-	if len(r.addr) > 10 {
-		return r.addr[:10] + "…"
-	}
-	return r.addr
+	return string(r.path)
 }
 
 // answered reports whether err is a device answering rather than staying

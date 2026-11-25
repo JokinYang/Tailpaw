@@ -593,6 +593,29 @@ func (i *Installer) Installed(ctx context.Context) (Status, error) {
 	return s.installedLinux()
 }
 
+// Firewall makes, or with remove undoes, the firewall rules that let the
+// LAN reach the agent, and nothing else: Install makes them along with
+// everything else, and this is for a device whose agent is started by
+// hand, or whose rules were lost when Windows asked and was answered
+// Cancel. The report says what was done and, where it needed an
+// administrator and had none, what to do instead. On Linux there are no
+// rules to make: a firewall there is administered as a system, and the
+// report says which manager is active.
+func (i *Installer) Firewall(ctx context.Context, remove bool) (Report, error) {
+	s := i.session(ctx)
+	if i.goos != "windows" {
+		s.note("There are no firewall rules to make here: on Linux a firewall is administered as a system, not per program.")
+		s.note("`tailpaw agent doctor` says whether ufw or firewalld is active, and what would let the ports through.")
+		return s.rep, nil
+	}
+	if remove {
+		s.removeFirewall()
+	} else {
+		s.installFirewall()
+	}
+	return s.rep, nil
+}
+
 // AutostartCommand is the command line that starts the agent at login in
 // user mode on Windows, the Run value's. It is empty in every other case.
 func (i *Installer) AutostartCommand() string {

@@ -30,7 +30,8 @@ type ExecOptions struct {
 	Encoding string
 	Timeout  time.Duration // 0 → the device's default
 	// Wait is how long to wait for the command to finish before it is
-	// handed off. Zero means 10 seconds.
+	// handed off. Zero means 10 seconds; below zero means not at all, so
+	// that a command that will not finish comes back running at once.
 	Wait        time.Duration
 	InlineBytes int
 }
@@ -127,8 +128,11 @@ func nonZero(v, fallback int) int {
 // be followed with TaskOutput and ended with TaskKill.
 func (s *Session) Exec(ctx context.Context, command string, opts ExecOptions) (ExecResult, error) {
 	wait := opts.Wait
-	if wait <= 0 {
+	switch {
+	case wait == 0:
 		wait = defaultExecWait
+	case wait < 0:
+		wait = 0 // asked to come back at once
 	}
 	req := protocol.TaskStartRequest{
 		Command: command, Shell: opts.Shell, Dir: opts.Dir, Env: opts.Env, Encoding: opts.Encoding,
@@ -271,6 +275,14 @@ func (s *Session) TaskWrite(ctx context.Context, id string, data []byte) (int, e
 func (s *Session) TaskRemove(ctx context.Context, id string) error {
 	var res json.RawMessage
 	return s.call(ctx, protocol.MethodTaskRemove, protocol.TaskRemoveRequest{ID: id}, &res)
+}
+
+// TaskCloseInput gives a task EOF on its stdin, for one started with
+// Stdin: a program reading a stream to its end, such as one waiting for
+// the input it was told to read until it ends, is released by this.
+func (s *Session) TaskCloseInput(ctx context.Context, id string) error {
+	var res json.RawMessage
+	return s.call(ctx, protocol.MethodTaskCloseInput, protocol.TaskCloseInputRequest{ID: id}, &res)
 }
 
 // TaskResize changes the size of a task's terminal.

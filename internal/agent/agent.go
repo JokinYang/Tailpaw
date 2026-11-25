@@ -31,8 +31,14 @@ import (
 
 // Defaults for Config fields left at zero.
 const (
-	DefaultInlineBytes = 64 << 10  // per stream in an inline result
-	MaxInlineBytes     = 384 << 10 // keeps a result under the protocol's frame limit, base64 included
+	DefaultInlineBytes = 64 << 10 // per stream in an inline result
+	// MaxInlineBytes is the most each stream may contribute to an inline
+	// result, which is the two of them in one frame. The protocol drops
+	// any frame over 1 MiB, and base64 makes data four thirds larger, so
+	// two streams of 384 KiB would be a megabyte and a half of JSON: a
+	// response too big to send, whose caller would wait for a timeout
+	// that says nothing. 320 KiB each leaves room for the rest.
+	MaxInlineBytes = 320 << 10
 
 	// DefaultRelayPort is the embedded LAN relay's TCP and UDP port. The
 	// command line listens on it; the agent itself is told where to listen.
@@ -131,6 +137,8 @@ type Agent struct {
 	// node is the tunnel layer once Run has started it, and nil before
 	// and after.
 	node *tunnel.Node
+	// stop ends a running agent; nil when it is not running.
+	stop context.CancelFunc
 }
 
 // New prepares an agent. It listens nowhere until Run.
@@ -252,6 +260,17 @@ func (a *Agent) Addr() net.Addr {
 	return a.addr
 }
 
+// Stop ends a running agent: Run returns once everything is shut down. It
+// does nothing when the agent is not running.
+func (a *Agent) Stop() {
+	a.mu.Lock()
+	stop := a.stop
+	a.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
 // Tunnel is the device's tunnel layer: nil before Run has started it and
 // after Close.
 func (a *Agent) Tunnel() *tunnel.Node {
@@ -274,6 +293,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("agent: %w", err)
 	}
 	defer release()
+
+	// Stop ends the agent from within, through the control channel.
+	ctx, stop := context.WithCancel(ctx)
+	a.mu.Lock()
+	a.stop = stop
+	a.mu.Unlock()
+	defer func() {
+		stop()
+		a.mu.Lock()
+		a.stop = nil
+		a.mu.Unlock()
+	}()
 
 	if err := a.startTunnel(ctx); err != nil {
 		a.Close()
@@ -432,6 +463,13 @@ func (a *Agent) Close() {
 }
 
 // tailpawSubsystem serves the "tailpaw" subsystem on a session channel.
+//
+// What a session may call follows from how it authenticated. A pairing
+// code buys the least there is: the session may learn about the device
+// and enroll a key, and that is all. Every method that does anything on
+// the device, running a command above all, is for a session that came
+// with an enrolled key; for the others it is refused by name, so that a
+// client learns why rather than that the method does not exist.
 func (a *Agent) tailpawSubsystem(sess gliderssh.Session) {
 	access := sshserver.SessionAccess(sess.Context())
 	if access.Level == sshserver.AccessNone {
@@ -445,6 +483,17 @@ func (a *Agent) tailpawSubsystem(sess gliderssh.Session) {
 	conn.Handle(protocol.MethodDeviceEnroll, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		return a.deviceEnroll(ctx, access, raw)
 	})
+	if access.Level != sshserver.AccessFull {
+		refuse := func(context.Context, json.RawMessage) (any, error) {
+			return nil, protocol.NewError(protocol.CodeForbidden,
+				"this session was authenticated with a pairing code and may only enroll a key; connect again with that key to do anything else")
+		}
+		for _, m := range inDeviceMethods {
+			conn.Handle(m, refuse)
+		}
+		a.serveSubsystems(conn, sess)
+		return
+	}
 	conn.Handle(protocol.MethodDevicePairOpen, func(_ context.Context, raw json.RawMessage) (any, error) {
 		return a.devicePairOpen(access, raw)
 	})
@@ -453,10 +502,32 @@ func (a *Agent) tailpawSubsystem(sess gliderssh.Session) {
 	conn.Handle(protocol.MethodTaskGet, a.taskGet)
 	conn.Handle(protocol.MethodTaskOutput, a.taskOutput)
 	conn.Handle(protocol.MethodTaskWrite, a.taskWrite)
+	conn.Handle(protocol.MethodTaskCloseInput, a.taskCloseInput)
 	conn.Handle(protocol.MethodTaskResize, a.taskResize)
 	conn.Handle(protocol.MethodTaskKill, a.taskKill)
 	conn.Handle(protocol.MethodTaskRemove, a.taskRemove)
+	conn.Handle(protocol.MethodPtyOpen, a.ptyOpen)
+	conn.Handle(protocol.MethodPtyRead, a.ptyRead)
+	conn.Handle(protocol.MethodPtyWrite, a.taskWrite)
+	conn.Handle(protocol.MethodPtyResize, a.taskResize)
+	conn.Handle(protocol.MethodPtyClose, a.taskKill)
+	a.serveSubsystems(conn, sess)
+}
 
+// inDeviceMethods are the methods that act on the device, and so need an
+// enrolled key. Every method the subsystem answers is either one of these
+// or one of ping, device.info and device.enroll.
+var inDeviceMethods = []string{
+	protocol.MethodDevicePairOpen,
+	protocol.MethodTaskStart, protocol.MethodTaskList, protocol.MethodTaskGet, protocol.MethodTaskOutput,
+	protocol.MethodTaskWrite, protocol.MethodTaskCloseInput, protocol.MethodTaskResize, protocol.MethodTaskKill,
+	protocol.MethodTaskRemove,
+	protocol.MethodPtyOpen, protocol.MethodPtyRead, protocol.MethodPtyWrite, protocol.MethodPtyResize, protocol.MethodPtyClose,
+}
+
+// serveSubsystems answers requests until the session ends, then reports
+// the exit status.
+func (a *Agent) serveSubsystems(conn *protocol.Conn, sess gliderssh.Session) {
 	err := conn.Serve(sess.Context())
 	switch {
 	case err == nil, errors.Is(err, io.EOF), errors.Is(err, context.Canceled), errors.Is(err, protocol.ErrClosed):

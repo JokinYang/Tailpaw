@@ -85,6 +85,24 @@ func Start(spec Spec) (*winproc.Process, error) {
 	return winproc.Start(opts)
 }
 
+// Interactive returns the options that start a shell waiting for input, as
+// a terminal session wants one: the login shell elsewhere, PowerShell or
+// cmd.exe on Windows, each loading what a login loads, the profile
+// included. The caller puts it on a terminal and sets the terminal's size.
+// env holds KEY=value lines to add, as Spec.Env does.
+//
+// It is for a session that has somewhere to read what a person types: the
+// process reads and answers on its streams until it is ended.
+func Interactive(sh Shell, env []string) (winproc.Options, error) {
+	if sh == "" {
+		sh = Default()
+	}
+	if err := ValidateEnv(env); err != nil {
+		return winproc.Options{}, err
+	}
+	return interactive(sh, env)
+}
+
 // Prepare turns spec into the options that start its process, without
 // starting it. Start is Prepare followed by winproc.Start. A caller that
 // needs to change how the process is attached, to put it on a terminal

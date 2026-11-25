@@ -207,7 +207,9 @@ func (r *Registry) Limits() Limits { return r.lim }
 // started; a queued task that later fails to start ends with Outcome
 // spawn_error instead.
 func (r *Registry) Start(spec Spec) (*Task, error) {
-	if strings.TrimSpace(spec.Command) == "" {
+	if strings.TrimSpace(spec.Command) == "" && spec.TTY == nil {
+		// A command has to be a command. A task on a terminal may have
+		// none: the shell itself then waits for input.
 		return nil, errors.New("tasks: the command is empty")
 	}
 	if err := shellrun.ValidateEnv(spec.Env); err != nil {

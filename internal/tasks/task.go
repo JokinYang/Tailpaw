@@ -232,13 +232,18 @@ func (t *Task) input() (io.WriteCloser, error) {
 	return proc.Stdin(), nil
 }
 
-// Resize changes the size of the task's terminal.
+// Resize changes the size of the task's terminal. A task that has no
+// terminal is ErrNotTTY; one whose terminal is gone, because the task has
+// finished or was not started yet, is ErrClosed.
 func (t *Task) Resize(cols, rows int) error {
 	t.mu.Lock()
-	proc := t.proc
+	proc, status := t.proc, t.status
 	t.mu.Unlock()
-	if proc == nil || t.spec.TTY == nil {
+	if t.spec.TTY == nil {
 		return ErrNotTTY
+	}
+	if proc == nil || status != StatusRunning {
+		return ErrClosed
 	}
 	return proc.Resize(cols, rows)
 }
@@ -333,12 +338,19 @@ func (s Spec) shellSpec() shellrun.Spec {
 }
 
 // startOnConsole runs the command attached to a terminal, through the
-// same shell invocation shellrun prepares.
+// same shell invocation shellrun prepares. Without a command, the shell
+// itself runs and waits for input: a terminal session as a task.
 func startOnConsole(spec Spec) (*winproc.Process, error) {
-	opts, err := shellrun.Prepare(spec.shellSpec())
-	if err != nil {
+	var opts winproc.Options
+	var err error
+	if strings.TrimSpace(spec.Command) == "" {
+		if opts, err = shellrun.Interactive(spec.Shell, spec.Env); err != nil {
+			return nil, err
+		}
+	} else if opts, err = shellrun.Prepare(spec.shellSpec()); err != nil {
 		return nil, err
 	}
+	opts.Dir = spec.Dir
 	opts.Console = &winproc.ConsoleOptions{Cols: spec.TTY.Cols, Rows: spec.TTY.Rows}
 	opts.NoWindow = false // a console child cannot also be started without a console
 	opts.Stdin = false

@@ -257,7 +257,6 @@ func TestPutValidation(t *testing.T) {
 		{"a name that is too long", device(strings.Repeat("a", 64), "bb"), nil},
 		{"a name with a space", device("my device", "bb"), nil},
 		{"no host key", func() Device { d := device("beta", "bb"); d.HostKey = ""; return d }(), nil},
-		{"no address", func() Device { d := device("beta", "bb"); d.WANAddr = ""; return d }(), nil},
 		{"the id of another device", func() Device { d := device("beta", "aa"); return d }(), ErrDuplicateID},
 	} {
 		err := r.Put(tc.d)
@@ -294,6 +293,17 @@ func TestPutValidation(t *testing.T) {
 	}
 	if got, _ := r.Get("alpha"); got.BaseAddr() != alpha.WANAddr {
 		t.Errorf("BaseAddr of a device with a public address = %q", got.BaseAddr())
+	}
+	// A device that serves no relay at all has no address of either kind.
+	// It is reached over the LAN, at the addresses it was heard at, and
+	// is as much a paired device as any other.
+	noRelay := device("gamma", "cc")
+	noRelay.WANAddr, noRelay.LANIPs = "", []string{"192.168.1.30"}
+	if err := r.Put(noRelay); err != nil {
+		t.Errorf("Put of a device with no relay: %v", err)
+	}
+	if got, _ := r.Get("gamma"); !sameDevice(got, noRelay) || got.BaseAddr() != "" {
+		t.Errorf("a device without a relay came back as %+v", got)
 	}
 	if (Device{}).BaseAddr() != "" {
 		t.Error(`BaseAddr of a zero Device is not ""`)

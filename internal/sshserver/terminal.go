@@ -209,9 +209,8 @@ func (s *Server) runTerminal(sess gliderssh.Session, client string, pty gliderss
 // terminalOptions returns the options that start the session's program on a
 // terminal. With a command, the shell is invoked the way shellrun always
 // invokes it, which works the same on a terminal. Without one, the shell
-// itself is what the client asked for and has to be started interactively;
-// shellrun only ever starts a shell to run a script in it, so that
-// invocation is composed here. The caller sets the terminal and its size.
+// itself is what the client asked for, started the way a login starts it.
+// The caller sets the terminal and its size.
 func (s *Server) terminalOptions(sess gliderssh.Session, cmd string) (winproc.Options, error) {
 	if cmd != "" {
 		opts, err := shellrun.Prepare(shellrun.Spec{
@@ -227,5 +226,5 @@ func (s *Server) terminalOptions(sess gliderssh.Session, cmd string) (winproc.Op
 		opts.NoWindow, opts.Stdin = false, false
 		return opts, nil
 	}
-	return interactiveShell(s.opts.DefaultShell, sessionEnv(sess))
+	return shellrun.Interactive(s.opts.DefaultShell, sessionEnv(sess))
 }
