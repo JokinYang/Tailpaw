@@ -2,6 +2,7 @@ package agentinstall
 
 import (
 	"context"
+	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -436,6 +437,26 @@ func TestDoctorWindows(t *testing.T) {
 			name:  "agent on another port",
 			extra: []InstallerOption{agentOn(func() agent.ControlStatus { st := runningAgent(); st.SSHAddr = "0.0.0.0:47480"; return st }())},
 			want:  []wantFinding{{SeverityWarn, "listens on another port", "TCP 47480", ""}},
+		},
+		{
+			// The service is up, and its agent answers only those who may
+			// read its data directory, SYSTEM and administrators. From a
+			// window that is not an administrator's that is nobody: said as
+			// so, with how to ask again, not as an agent that does not
+			// answer.
+			name: "the service is up, but not this account's to ask",
+			opts: func(o Options) Options { o.Mode = ModeService; return o },
+			setup: func(h *harness) {
+				h.svc.st = ServiceStatus{Exists: true, Running: true, State: "RUNNING", Command: `"C:\Program Files\Tailpaw\tailpaw.exe" agent run --data-dir C:\ProgramData\tailpaw\agent`}
+				h.dialErr = fs.ErrPermission
+			},
+			want: []wantFinding{
+				{SeverityOK, "The Tailpaw service is running", "", ""},
+				// Where the endpoint is, and where what the service
+				// reports can be read without asking it.
+				{SeverityWarn, "not this account's to ask", `C:\ProgramData\tailpaw\agent\agent.log`, "tailpaw agent doctor --mode service"},
+			},
+			notWant: []string{"does not answer"},
 		},
 	}
 	for _, tc := range cases {

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -85,7 +86,8 @@ type Options struct {
 	RelayPort int
 	// DataDir is where the running agent keeps its data. Doctor reaches
 	// the agent's control channel through it. Empty means the agent's
-	// default, DefaultDataDir.
+	// default, DefaultDataDir; in service mode, where the agent's own
+	// profile is one nobody at the keyboard can easily name, ServiceDataDir.
 	DataDir string
 	// FirewallProfile is which Windows networks the firewall rules apply
 	// to: FirewallPrivate (the default), FirewallAny, or a comma-separated
@@ -286,6 +288,10 @@ type Installer struct {
 	// noControl skips the running agent's control channel.
 	noControl bool
 	fs        fsHooks
+	// makeServiceDir makes the directory the service keeps its data in,
+	// for the service account and administrators alone: the Windows
+	// backends set it, and nothing else has to.
+	makeServiceDir func(string) error
 }
 
 // installerOptions is what the options set, before New turns it into an
@@ -302,6 +308,9 @@ type installerOptions struct {
 	dial      DialControl
 	noControl bool
 	fs        *fsHooks
+	// makeServiceDir replaces how the service's data directory is made
+	// and protected. Tests use it.
+	makeServiceDir func(string) error
 }
 
 // InstallerOption adds to what New builds. WithRunner and the probes let a
@@ -349,6 +358,9 @@ func withEnv(getenv func(string) string) InstallerOption {
 }
 func withUser(name string) InstallerOption { return func(o *installerOptions) { o.user = name } }
 func withFiles(h fsHooks) InstallerOption  { return func(o *installerOptions) { o.fs = &h } }
+func withMakeServiceDir(f func(string) error) InstallerOption {
+	return func(o *installerOptions) { o.makeServiceDir = f }
+}
 
 // backendsFor holds, per platform, what only a host of that platform can
 // provide natively. The Windows and the Linux file each register theirs.
@@ -396,6 +408,9 @@ func New(opts Options, opts2 ...InstallerOption) (*Installer, error) {
 	if o.fs != nil {
 		in.fs = *o.fs
 	}
+	if o.makeServiceDir != nil {
+		in.makeServiceDir = o.makeServiceDir
+	}
 
 	if in.runner == nil {
 		in.runner = ExecRunner{}
@@ -405,6 +420,12 @@ func New(opts Options, opts2 ...InstallerOption) (*Installer, error) {
 	}
 	if in.fs.mkdirAll == nil {
 		in.fs = osFSHooks()
+	}
+	if in.makeServiceDir == nil {
+		// Nothing to protect a directory from on this host: the Windows
+		// backends do it, where the service account is not the one at the
+		// keyboard.
+		in.makeServiceDir = func(string) error { return nil }
 	}
 	if in.dial == nil {
 		in.dial = dialAgentControl
@@ -636,9 +657,10 @@ func (i *Installer) runArgs() []string { return runArgsFor(i.opts, i.goos) }
 
 // runArgsFor is what starts the agent after its program's name, in the
 // autostart entry, the service and the systemd unit: agent run, and the
-// data directory when one was asked for. Without the latter the agent would
-// start on its default data directory, whatever the install was told to
-// serve, and find neither its identity nor its clients there.
+// data directory unless it is the agent's default. Told another directory,
+// the agent would start on its default and find neither its identity nor
+// its clients there; and a system service must be told, since its default
+// is the service account's, which is nowhere useful: see ServiceDataDir.
 func runArgsFor(o Options, goos string) []string {
 	args := []string{"agent", "run"}
 	if dir := o.explicitDataDir(goos); dir != "" {
@@ -647,9 +669,20 @@ func runArgsFor(o Options, goos string) []string {
 	return args
 }
 
-// explicitDataDir is Options.DataDir when it names another directory than
-// the default, which is what the agent starts on when told nothing.
+// explicitDataDir is where the agent starts, when that is not the default
+// it would start on by itself.
 func (o Options) explicitDataDir(goos string) string {
+	dir := o.serviceDataDir(goos)
+	if dir == "" || samePath(goos, dir, DefaultDataDir()) {
+		return ""
+	}
+	return dir
+}
+
+// givenDataDir is Options.DataDir when one was given that is not the
+// agent's default: what a command that repeats this install has to name.
+// The service mode's own default need not be named.
+func (o Options) givenDataDir(goos string) string {
 	if o.DataDir == "" || samePath(goos, o.DataDir, DefaultDataDir()) {
 		return ""
 	}
@@ -692,10 +725,41 @@ func DefaultDataDir() string {
 	return filepath.Join(dir, "tailpaw", "agent")
 }
 
+// ServiceDataDir is where the agent keeps its data as a system service when
+// nobody said: a directory of its own, not the service account's. That
+// account's is one an administrator can hardly name (on Windows, under the
+// SYSTEM profile), and on Linux a system service has no HOME to find one
+// under at all: told nothing, the agent started by the system's unit would
+// have nowhere to keep its identity, and would not start.
+func ServiceDataDir(goos string) string {
+	if goos == "windows" {
+		root := os.Getenv("ProgramData")
+		if root == "" {
+			// Not in this process's environment, as on a machine that
+			// is not Windows: the one every Windows has.
+			root = `C:\ProgramData`
+		}
+		return pathFor(goos, root, "tailpaw", "agent")
+	}
+	return linuxServiceDataDir
+}
+
+// linuxServiceDataDir is ServiceDataDir on Linux, in systemd's own terms:
+// the unit's StateDirectory= makes /var/lib/tailpaw with it.
+const linuxServiceDataDir = "/var/lib/tailpaw"
+
+// serviceDataDir is Options.DataDir with service mode's default filled in.
+func (o Options) serviceDataDir(goos string) string {
+	if o.DataDir != "" || o.Mode != ModeService {
+		return o.DataDir
+	}
+	return ServiceDataDir(goos)
+}
+
 // dataDir is where the agent under examination keeps its data.
 func (i *Installer) dataDir() string {
-	if i.opts.DataDir != "" {
-		return i.opts.DataDir
+	if dir := i.opts.serviceDataDir(i.goos); dir != "" {
+		return dir
 	}
 	return DefaultDataDir()
 }
@@ -709,6 +773,53 @@ func (s *session) dataDir() string {
 	return "its data directory"
 }
 
+// agentLogFile is where an agent that the Windows service manager started
+// reports, in its data directory: it has no terminal. An agent systemd
+// started writes to its standard error, and the journal keeps it.
+const agentLogFile = "agent.log"
+
+// serviceDataNote says where the service keeps its data and what it
+// reports, and how to reach the agent there. None of that is where the
+// commands of this account would look by default.
+func (s *session) serviceDataNote() {
+	goos := s.inst.goos
+	dir := s.inst.opts.serviceDataDir(goos)
+	if dir == "" {
+		return
+	}
+	if goos == "windows" {
+		s.note("The service keeps its data in %s, where only SYSTEM and administrators can read, and reports to %s. "+
+			"To pair a client, see its status or stop it, name that directory from an administrator window: "+
+			"tailpaw agent pair --data-dir \"%s\". To start it again: Start-Service %s.", dir, pathFor(goos, dir, agentLogFile), dir, Name)
+		return
+	}
+	// Linux's agent has no log of its own: what it reports is on its
+	// standard error, which systemd keeps in the journal.
+	s.note("The service keeps its data in %s. To pair a client, see its status or stop it: "+
+		"sudo tailpaw agent pair --data-dir %s. To start it again: sudo systemctl start %s. "+
+		"What the agent reports is in the journal: sudo journalctl -u %s.",
+		dir, dir, unitName, unitName)
+}
+
+// ServiceRegistered reports whether the agent is registered as a system
+// service on this machine: the Windows service, or on Linux the system
+// unit. It changes nothing and needs no administrator. `tailpaw agent
+// start` asks, since a service is started through its manager and not as
+// one more process.
+func ServiceRegistered() bool {
+	switch runtime.GOOS {
+	case "windows":
+		return serviceRegistered != nil && serviceRegistered()
+	case "linux":
+		_, err := os.Stat(path.Join(systemUnitDir, unitFile))
+		return err == nil
+	}
+	return false
+}
+
+// serviceRegistered asks the service manager, on Windows; nil elsewhere.
+var serviceRegistered func() bool
+
 // session is one Install, Uninstall, Installed or Doctor call: the
 // installer plus everything the call records.
 type session struct {
@@ -718,6 +829,9 @@ type session struct {
 	// nets is what the machine is connected to, asked of the system at
 	// most once per call.
 	nets *netInfo
+	// dialErr is why the agent's control channel could not be reached, the
+	// last time it was asked.
+	dialErr error
 }
 
 func (i *Installer) session(ctx context.Context) *session {
@@ -827,6 +941,7 @@ func (s *session) agentStatus() (st agent.ControlStatus, ok bool) {
 	defer cancel()
 	conn, err := s.inst.dial(ctx, dir)
 	if err != nil {
+		s.dialErr = err
 		return st, false
 	}
 	defer conn.Close() //nolint:errcheck // done with it
@@ -834,6 +949,27 @@ func (s *session) agentStatus() (st agent.ControlStatus, ok bool) {
 		return st, false
 	}
 	return st, true
+}
+
+// controlDenied says that the control channel was not this process's to
+// reach, the last time it was asked: the agent's data directory is not
+// this account's to read. That is so for a service, whose data belongs to
+// the account it runs as and the administrators.
+func (s *session) controlDenied() bool { return errors.Is(s.dialErr, fs.ErrPermission) }
+
+// deniedFix is how to run doctor again with the rights to read the agent's
+// data directory, when controlDenied.
+func (s *session) deniedFix() string {
+	o := s.inst.opts
+	switch {
+	case o.Mode == ModeService && s.inst.goos == "windows":
+		return "Run this again from an administrator window: tailpaw agent doctor --mode service"
+	case o.Mode == ModeService:
+		return "Run this again as root, the account the service runs as: sudo tailpaw agent doctor --mode service"
+	case o.DataDir != "":
+		return fmt.Sprintf("Run this again as the account the agent runs as: tailpaw agent doctor --data-dir %q", o.DataDir)
+	}
+	return "Run this again as the account the agent runs as"
 }
 
 // dialAgentControl is the default DialControl: the agent's own, which has
@@ -876,6 +1012,19 @@ func isAbs(goos, p string) bool {
 		return false
 	}
 	return (p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')
+}
+
+// pathFor joins the elements into one path of goos, which need not be the
+// system this runs on: the Windows installer is examined from Linux too,
+// where filepath.Join would write its separators into a Windows path.
+func pathFor(goos string, elem ...string) string {
+	if goos != "windows" {
+		return path.Join(elem...)
+	}
+	for i := 0; i+1 < len(elem); i++ {
+		elem[i] = strings.TrimRight(elem[i], `\/`)
+	}
+	return strings.Join(elem, `\`)
 }
 
 // samePath compares two paths of goos. Windows paths name the same file

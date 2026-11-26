@@ -33,6 +33,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"tailpaw/internal/agent"
+	"tailpaw/internal/agentinstall"
 	"tailpaw/internal/client"
 	"tailpaw/internal/discover"
 	"tailpaw/internal/protocol"
@@ -78,6 +79,11 @@ type Options struct {
 	// Probe looks for devices on the LAN in place of the prober. Tests
 	// use it to have a device answer as it would from several addresses.
 	Probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)
+	// ServiceRegistered reports whether the agent is installed as a system
+	// service on this machine. `tailpaw agent start` asks, since a service
+	// is started through its manager and not as one more process. Nil asks
+	// the system; tests answer for it.
+	ServiceRegistered func() bool
 }
 
 // Execute runs the command line and returns what to exit with; see ExitCode.
@@ -217,6 +223,9 @@ func (st *state) interactive() bool {
 
 // NewRoot builds the command tree over opts.
 func NewRoot(opts Options) *cobra.Command {
+	if opts.ServiceRegistered == nil {
+		opts.ServiceRegistered = agentinstall.ServiceRegistered
+	}
 	return newRoot(&state{opts: opts})
 }
 

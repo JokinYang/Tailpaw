@@ -62,6 +62,10 @@ type harness struct {
 	// terminal says whether commands may ask a question, as when a person
 	// runs them; they may not by default.
 	terminal bool
+	// service says whether the agent is installed as a system service
+	// here, as `tailpaw agent start` asks. Nothing is asked of the real
+	// machine.
+	service bool
 }
 
 func newHarness(t *testing.T, device *testutil.Device) *harness {
@@ -81,6 +85,8 @@ func (h *harness) options(stdin io.Reader, stdout, stderr io.Writer) Options {
 		DiscoverPort: h.discoverPort, Probe: h.probe,
 		// Nothing here can answer a question, unless the test says so.
 		Terminal: func() bool { return h.terminal },
+		// And nothing is asked whether this machine has the service.
+		ServiceRegistered: func() bool { return h.service },
 	}
 }
 
@@ -324,6 +330,12 @@ func TestPairExecAndFollow(t *testing.T) {
 	h.json("info").into(t, &info) // one device: it is the one meant
 	if info.Name != "bench-01" || info.OS != runtime.GOOS || info.Shells.Default == "" || info.Tunnel.LANAddr != "" || info.LAN.LANMode != "both" {
 		t.Errorf("info = %+v", info)
+	}
+	if !info.Forwarding.LoopbackOnly {
+		t.Errorf("info does not say what a forwarded port reaches: %+v", info.Forwarding)
+	}
+	if r := h.run("info"); r.exit != 0 || !strings.Contains(r.out, "forwarding:  this device's own loopback services only") {
+		t.Errorf("info for a person: exit %d, stdout %q", r.exit, r.out)
 	}
 	var ping pingResult
 	h.json("ping", "bench-01").into(t, &ping)

@@ -111,6 +111,13 @@ type Config struct {
 	// Debugf receives the tunnel's and the network stack's diagnostics,
 	// which are many. Nil keeps them for `tailpaw agent logs` only.
 	Debugf func(format string, args ...any)
+
+	// Serving is called once, when the agent serves: its listeners are
+	// up, and nothing is left but to wait for the end. It is called on a
+	// goroutine of Run's, and must not block: Run waits for it. The agent
+	// as a Windows service has its manager told it runs then, and not
+	// before, so that a service listed as running serves.
+	Serving func()
 }
 
 // Agent is the device side of Tailpaw.
@@ -340,6 +347,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		if err := a.startDiscovery(ctx); err != nil {
 			a.logf("agent %s: %v; `tailpaw add --lan` will not find this device", a.name, err)
 		}
+	}
+	if a.cfg.Serving != nil {
+		a.cfg.Serving()
 	}
 	<-ctx.Done()
 	a.Close()

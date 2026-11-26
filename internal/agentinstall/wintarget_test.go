@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The Windows logic, tested on any host: every step ends in a fake.
@@ -17,8 +18,14 @@ const (
 	winRegDelete   = `reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Tailpaw /f`
 	winNetshDelete = `netsh advfirewall firewall delete rule name=Tailpaw`
 	winNetshShow   = `netsh advfirewall firewall show rule name=Tailpaw verbose`
-	winSCCreate    = `sc.exe create Tailpaw binPath= "\"C:\Program Files\Tailpaw\tailpaw.exe\" agent run" start= delayed-auto DisplayName= "Tailpaw Agent"`
-	winSCConfig    = `sc.exe config Tailpaw binPath= "\"C:\Program Files\Tailpaw\tailpaw.exe\" agent run" start= delayed-auto`
+	// winServiceDataDir is where the service keeps its data when nobody
+	// said: ServiceDataDir, which spells ProgramData the same on every host.
+	winServiceDataDir = `C:\ProgramData\tailpaw\agent`
+	winSCCreate       = `sc.exe create Tailpaw binPath= "\"C:\Program Files\Tailpaw\tailpaw.exe\" agent run --data-dir C:\ProgramData\tailpaw\agent" start= delayed-auto DisplayName= "Tailpaw Agent"`
+	winSCConfig       = `sc.exe config Tailpaw binPath= "\"C:\Program Files\Tailpaw\tailpaw.exe\" agent run --data-dir C:\ProgramData\tailpaw\agent" start= delayed-auto`
+	// winServiceDir is what gives the service's data directory to SYSTEM
+	// and the administrators alone.
+	winServiceDir  = `icacls "C:\ProgramData\tailpaw\agent" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`
 	winNetstatTCP  = "netstat -ano -p tcp"
 	winNetstatUDP  = "netstat -ano -p udp"
 	winNetProfiles = `powershell -NoProfile -Command "Get-NetConnectionProfile | ForEach-Object { '{0}|{1}|{2}' -f $_.InterfaceAlias, $_.NetworkCategory, $_.IPv4Connectivity }"`
@@ -231,7 +238,7 @@ func TestWindowsServiceModeSequence(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 	wantOps := []svcOp{
-		{"create", "Tailpaw", winTestExe, []string{"agent", "run"}, ServiceConfig{
+		{"create", "Tailpaw", winTestExe, []string{"agent", "run", "--data-dir", winServiceDataDir}, ServiceConfig{
 			DisplayName: "Tailpaw Agent", Description: "Tailpaw Agent: lets enrolled clients debug this device over SSH", DelayedAutoStart: true,
 		}},
 		{"start", "Tailpaw", "", nil, ServiceConfig{}},
@@ -243,16 +250,87 @@ func TestWindowsServiceModeSequence(t *testing.T) {
 	for _, a := range rep.Actions {
 		commands = append(commands, a.Command)
 	}
-	wantCommands := []string{winSCCreate, "sc.exe start Tailpaw", winNetshDelete, winNetshAdd("TCP", "private,domain"), winNetshAdd("UDP", "private,domain")}
+	// The service's data directory is made first: the service starts into it.
+	wantCommands := []string{winServiceDir, winSCCreate, "sc.exe start Tailpaw", winNetshDelete, winNetshAdd("TCP", "private,domain"), winNetshAdd("UDP", "private,domain")}
 	if !reflect.DeepEqual(commands, wantCommands) {
 		t.Errorf("commands = %q, want %q", commands, wantCommands)
+	}
+	if !reflect.DeepEqual(h.madeDirs, []string{winServiceDataDir}) {
+		t.Errorf("directories made for the service's data = %q, want %q", h.madeDirs, []string{winServiceDataDir})
 	}
 	if len(rep.Failed()) != 0 || len(h.runKey.ops) != 0 {
 		t.Errorf("failed = %+v, registry = %v", rep.Failed(), h.runKey.ops)
 	}
-	if !strings.Contains(strings.Join(rep.Notes, "\n"), "session 0") {
-		t.Errorf("nothing about session 0: %q", rep.Notes)
+	notes := strings.Join(rep.Notes, "\n")
+	// The log is named with Windows's own separator, whichever system
+	// examines the installer.
+	for _, want := range []string{"session 0", "keeps its data in " + winServiceDataDir, `tailpaw agent pair --data-dir "` + winServiceDataDir + `"`, "Start-Service Tailpaw", winServiceDataDir + `\` + agentLogFile} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("the notes do not say %q:\n%s", want, rep.Notes)
+		}
 	}
+}
+
+// TestWindowsServiceDataDirectory is the directory the service keeps its
+// data in. The service runs as SYSTEM, and its data is where nobody's
+// commands look by default: so the service is told the directory in its
+// command line, the directory is made before the service starts, and the
+// person is told where it is and how to reach the agent through it.
+func TestWindowsServiceDataDirectory(t *testing.T) {
+	const given = `D:\Tailpaw Service`
+	t.Run("a dry run lists it and makes nothing", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe, Mode: ModeService, DryRun: true})
+		rep, err := in.Install(context.Background())
+		if err != nil || len(h.madeDirs) != 0 || len(h.svc.ops) != 0 {
+			t.Fatalf("Install = %v, made %q, service changes %v", err, h.madeDirs, h.svc.ops)
+		}
+		if rep.Actions[0].Command != winServiceDir || len(rep.Actions) != 6 {
+			t.Errorf("the plan = %+v, want %q first and six steps", rep.Actions, winServiceDir)
+		}
+		if notes := strings.Join(rep.Notes, " "); !strings.Contains(notes, "keeps its data in "+winServiceDataDir) {
+			t.Errorf("a dry run does not say where the data will be: %q", rep.Notes)
+		}
+	})
+	t.Run("one that was given", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe, Mode: ModeService, DataDir: given}, WithElevated(elevated(true)))
+		rep, err := in.Install(context.Background())
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if !reflect.DeepEqual(h.madeDirs, []string{given}) {
+			t.Errorf("made %q, want %q", h.madeDirs, []string{given})
+		}
+		args := []string{"agent", "run", "--data-dir", given}
+		if op := h.svc.ops[0]; !reflect.DeepEqual(op.args, args) {
+			t.Errorf("the service was registered with %q, want %q", op.args, args)
+		}
+		if want := "sc.exe create Tailpaw binPath= \"\\\"C:\\Program Files\\Tailpaw\\tailpaw.exe\\\" agent run --data-dir \\\"D:\\Tailpaw Service\\\"\" start= delayed-auto DisplayName= \"Tailpaw Agent\""; rep.Actions[1].Command != want {
+			t.Errorf("create command = %q, want %q", rep.Actions[1].Command, want)
+		}
+		if notes := strings.Join(rep.Notes, " "); !strings.Contains(notes, "keeps its data in "+given) {
+			t.Errorf("notes = %q", rep.Notes)
+		}
+	})
+	t.Run("one that cannot be made stops the install before the service", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe, Mode: ModeService}, WithElevated(elevated(true)))
+		h.makeDirErr = errors.New("access is denied")
+		rep, err := in.Install(context.Background())
+		if err == nil || !strings.Contains(err.Error(), winServiceDataDir) || !strings.Contains(err.Error(), "access is denied") {
+			t.Fatalf("Install error = %v, want one about the directory", err)
+		}
+		if len(h.svc.ops) != 0 || len(rep.Failed()) != 1 || rep.Actions[0].Command != winServiceDir {
+			t.Errorf("the service changes = %v, failed = %+v", h.svc.ops, rep.Failed())
+		}
+	})
+	t.Run("user mode makes no such directory", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe})
+		if _, err := in.Install(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.madeDirs) != 0 {
+			t.Errorf("user mode made %q", h.madeDirs)
+		}
+	})
 }
 
 func TestWindowsServiceModeReinstallPointsTheServiceAtThisExe(t *testing.T) {
@@ -277,9 +355,44 @@ func TestWindowsServiceModeReinstallPointsTheServiceAtThisExe(t *testing.T) {
 	if !started {
 		t.Error("no start step in the plan")
 	}
-	if want := fmt.Sprintf("%q agent run", winTestExe); h.svc.st.Command != want {
+	if want := fmt.Sprintf("%q agent run --data-dir %s", winTestExe, winServiceDataDir); h.svc.st.Command != want {
 		t.Errorf("service command = %q, want %q", h.svc.st.Command, want)
 	}
+}
+
+// TestStartingTheServiceWaitsForWhatIsTrue: the installer waits for the
+// manager to report the service running, through the states a start goes
+// through. A service still starting is waited for. One that looks stopped
+// for an instant right after the start is not believed yet: the manager
+// reports the last the service told it, and the new process may not have
+// said anything. One that stays stopped has failed, and the install says
+// where the reason is.
+func TestStartingTheServiceWaitsForWhatIsTrue(t *testing.T) {
+	keep := startSettle
+	startSettle = 100 * time.Millisecond
+	defer func() { startSettle = keep }()
+
+	t.Run("starting, then running", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe, Mode: ModeService}, WithElevated(elevated(true)))
+		h.svc.onItsWay = []string{"STOPPED", "START_PENDING", "START_PENDING"}
+		rep, err := in.Install(context.Background())
+		if err != nil || len(rep.Failed()) != 0 {
+			t.Fatalf("Install = %v, failed %+v", err, rep.Failed())
+		}
+	})
+	t.Run("stopped for good", func(t *testing.T) {
+		in, h := newInstaller(t, "windows", Options{Exe: winTestExe, Mode: ModeService}, WithElevated(elevated(true)))
+		h.svc.runningAfterStart = false
+		_, err := in.Install(context.Background())
+		if err == nil {
+			t.Fatal("an install whose service died on its start was called a success")
+		}
+		for _, want := range []string{"stopped without ever reporting that it runs", winServiceDataDir + `\` + agentLogFile} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error does not say %q: %v", want, err)
+			}
+		}
+	})
 }
 
 func TestWindowsServiceModeNeedsAnAdministrator(t *testing.T) {
@@ -394,8 +507,10 @@ func TestWindowsFirstInstallHasNoOldRulesToRemove(t *testing.T) {
 	if err != nil || len(rep.Failed()) != 0 {
 		t.Fatalf("Install = %v with %+v failed", err, rep.Failed())
 	}
-	if rep.Actions[2].Skipped != "there were none" || rep.Actions[2].Err != "" {
-		t.Errorf("delete step = %+v", rep.Actions[2])
+	// The fourth step, after the service's directory, the service and
+	// its start.
+	if rep.Actions[3].Skipped != "there were none" || rep.Actions[3].Err != "" {
+		t.Errorf("delete step = %+v", rep.Actions[3])
 	}
 }
 

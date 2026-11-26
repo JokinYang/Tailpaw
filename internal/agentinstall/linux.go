@@ -50,8 +50,9 @@ func (o Options) wantedBy() string {
 // linuxUnit is the systemd unit. The PATH is baked in because a unit does
 // not inherit the shell's, and the agent runs tools for its clients.
 // Restart=on-failure brings the agent back when it dies, and leaves a
-// clean stop stopped. The data directory is named when one was asked for:
-// told nothing, the agent would start on its default one.
+// clean stop stopped. The data directory is named unless it is the agent's
+// default: a system service has no HOME, so told nothing it would have
+// nowhere to find one. Its own is made by systemd, as the service's StateDirectory.
 func linuxUnit(o Options, pathEnv string) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\nDescription=Tailpaw Agent\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n")
@@ -60,6 +61,13 @@ func linuxUnit(o Options, pathEnv string) string {
 		b.WriteString(" --data-dir " + systemdExec(dir))
 	}
 	b.WriteString("\n")
+	if o.Mode == ModeService && o.serviceDataDir("linux") == linuxServiceDataDir {
+		// systemd makes /var/lib/tailpaw before the agent starts, owned
+		// by the service's user: with a User= of its own, the agent could
+		// not make it, /var/lib being root's; and root's own would be
+		// readable only by root, either way.
+		b.WriteString("StateDirectory=tailpaw\nStateDirectoryMode=0700\n")
+	}
 	if o.Mode == ModeService && o.ServiceUser != "" {
 		b.WriteString("User=" + o.ServiceUser + "\n")
 	}
@@ -116,6 +124,9 @@ func (s *session) installLinux() (Report, error) {
 	}
 	if _, err := s.runSystemctl("Start the agent now and at every "+starts, "enable", "--now", unitName); err != nil {
 		return s.rep, err
+	}
+	if o.Mode == ModeService {
+		s.serviceDataNote()
 	}
 	s.lingerNotes()
 	return s.rep, nil

@@ -114,7 +114,7 @@ func (s *session) installCommand() string {
 	if o.RelayPort != DefaultRelayPort {
 		cmd += fmt.Sprintf(" --relay-port %d", o.RelayPort)
 	}
-	if dir := o.explicitDataDir(goos); dir != "" {
+	if dir := o.givenDataDir(goos); dir != "" {
 		cmd += " " + strings.Join(quotedArgs([]string{"--data-dir", dir}), " ")
 	}
 	return cmd

@@ -125,6 +125,15 @@ func (s *session) linuxRunningFindings() []Finding {
 	state = firstLine(state)
 	tcp, tcpKnown := s.linuxPorts("-ltn")
 	switch {
+	case err == nil && s.controlDenied():
+		// systemd has the unit up, and the agent answers nobody who
+		// cannot read its data directory: a service's belongs to the
+		// account it runs as.
+		f := []Finding{warnf("The unit is active, but the agent is not this account's to ask",
+			fmt.Sprintf("systemd reports the unit %s, and the agent's endpoint is in %s, which this process may not read. An agent installed as a service runs as the account of its unit (User=), root by default; what it reports is in the journal: sudo journalctl -u %s.",
+				state, s.dataDir(), unitName),
+			s.deniedFix())}
+		return append(f, s.linuxPortsFindings(tcp, tcpKnown)...)
 	case err == nil:
 		// systemd says the unit is up, so the agent runs under another
 		// account or with another data directory.

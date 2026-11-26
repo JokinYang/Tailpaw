@@ -143,7 +143,7 @@ func TestDryRunDoesNothingAndListsEverything(t *testing.T) {
 		installHas []string
 	}{
 		{"windows", ModeUser, winTestExe, 4, 4, []string{winRegAdd, winNetshAdd("TCP", "private,domain"), winNetshAdd("UDP", "private,domain"), winNetshDelete}},
-		{"windows", ModeService, winTestExe, 5, 4, []string{winSCCreate, "sc.exe start Tailpaw", winNetshAdd("TCP", "private,domain")}},
+		{"windows", ModeService, winTestExe, 6, 4, []string{winServiceDir, winSCCreate, "sc.exe start Tailpaw", winNetshAdd("TCP", "private,domain")}},
 		{"linux", ModeUser, linTestExe, 3, 3, []string{"systemctl --user daemon-reload", "systemctl --user enable --now tailpaw", "ExecStart=/opt/tailpaw/tailpaw agent run"}},
 		{"linux", ModeService, linTestExe, 3, 3, []string{"systemctl daemon-reload", "systemctl enable --now tailpaw", "WantedBy=multi-user.target"}},
 	}
@@ -161,9 +161,9 @@ func TestDryRunDoesNothingAndListsEverything(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v", what, err)
 				}
-				if probes != 0 || len(h.runner.calls) != 0 || len(h.runKey.ops) != 0 || len(h.svc.ops) != 0 || len(h.fs.files) != 0 {
-					t.Fatalf("%s touched the system: %d probes, commands %v, registry %v, service %v, files %v",
-						what, probes, h.runner.calls, h.runKey.ops, h.svc.ops, h.fs.files)
+				if probes != 0 || len(h.runner.calls) != 0 || len(h.runKey.ops) != 0 || len(h.svc.ops) != 0 || len(h.fs.files) != 0 || len(h.madeDirs) != 0 {
+					t.Fatalf("%s touched the system: %d probes, commands %v, registry %v, service %v, files %v, directories %v",
+						what, probes, h.runner.calls, h.runKey.ops, h.svc.ops, h.fs.files, h.madeDirs)
 				}
 				want := p.install
 				if what == "uninstall" {

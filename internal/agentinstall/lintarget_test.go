@@ -60,7 +60,9 @@ func TestLinuxUnitFileSystemMode(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 	want := "[Unit]\nDescription=Tailpaw Agent\nAfter=network-online.target\nWants=network-online.target\n\n" +
-		"[Service]\nExecStart=/opt/tailpaw/tailpaw agent run\nUser=tailpaw\nRestart=on-failure\nRestartSec=3\n" +
+		"[Service]\nExecStart=/opt/tailpaw/tailpaw agent run --data-dir /var/lib/tailpaw\n" +
+		"StateDirectory=tailpaw\nStateDirectoryMode=0700\n" +
+		"User=tailpaw\nRestart=on-failure\nRestartSec=3\n" +
 		"Environment=PATH=" + testPath + "\n\n[Install]\nWantedBy=multi-user.target\n"
 	if got := string(h.fs.files[systemUnitPath]); got != want {
 		t.Fatalf("unit =\n%s\nwant\n%s", got, want)
@@ -74,6 +76,74 @@ func TestLinuxUnitFileSystemMode(t *testing.T) {
 	}
 	if h.runner.ran("loginctl") {
 		t.Error("service mode asked about lingering")
+	}
+	// Where the data is and how to reach the agent there; and where what
+	// the agent reports can be read, which on Linux is the journal and not
+	// a file in the directory, as it is on Windows.
+	notes := strings.Join(rep.Notes, " ")
+	for _, want := range []string{"keeps its data in /var/lib/tailpaw", "sudo tailpaw agent pair --data-dir /var/lib/tailpaw", "sudo journalctl -u tailpaw"} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("the notes do not say %q: %q", want, rep.Notes)
+		}
+	}
+	if strings.Contains(notes, "agent.log") {
+		t.Errorf("on Linux no agent writes agent.log, and the notes send people to it: %q", rep.Notes)
+	}
+}
+
+// TestLinuxServiceUnitNamesItsDataDirectory: a system service has no HOME,
+// and the agent finds its default data directory through one. Told nothing,
+// the agent started by the system's unit would have nowhere to keep its
+// identity, and would not start: the unit names the directory. The default
+// is one systemd makes for the service's own account; one that was given is
+// the administrator's to have made.
+func TestLinuxServiceUnitNamesItsDataDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		opts     Options
+		wantExec string
+		stateDir bool // systemd is asked to make the directory
+	}{
+		{"as root, told nothing", Options{Mode: ModeService},
+			"ExecStart=/opt/tailpaw/tailpaw agent run --data-dir /var/lib/tailpaw", true},
+		{"as another account, told nothing", Options{Mode: ModeService, ServiceUser: "dev"},
+			"ExecStart=/opt/tailpaw/tailpaw agent run --data-dir /var/lib/tailpaw", true},
+		{"a directory that was given", Options{Mode: ModeService, DataDir: "/srv/tailpaw"},
+			"ExecStart=/opt/tailpaw/tailpaw agent run --data-dir /srv/tailpaw", false},
+		{"the default spelled out", Options{Mode: ModeService, DataDir: "/var/lib/tailpaw"},
+			"ExecStart=/opt/tailpaw/tailpaw agent run --data-dir /var/lib/tailpaw", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.Exe = linTestExe
+			in, h := newInstaller(t, "linux", opts, WithElevated(elevated(true)))
+			rep, err := in.Install(context.Background())
+			if err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			unit := string(h.fs.files[systemUnitPath])
+			if !strings.Contains(unit, tc.wantExec+"\n") {
+				t.Errorf("the unit does not start the agent on its data directory:\n%s\nwant %s", unit, tc.wantExec)
+			}
+			if got := strings.Contains(unit, "StateDirectory=tailpaw\nStateDirectoryMode=0700\n"); got != tc.stateDir {
+				t.Errorf("asked systemd for the directory: %v, want %v:\n%s", got, tc.stateDir, unit)
+			}
+			// Doctor and the control commands look where the service keeps its data.
+			if in.dataDir() != tc.opts.serviceDataDir("linux") {
+				t.Errorf("dataDir() = %q", in.dataDir())
+			}
+			if notes := strings.Join(rep.Notes, " "); !strings.Contains(notes, "keeps its data in "+tc.opts.serviceDataDir("linux")) {
+				t.Errorf("notes = %q", rep.Notes)
+			}
+		})
+	}
+	// A user unit is where the user's own data is, as before.
+	in, h := newInstaller(t, "linux", Options{Exe: linTestExe})
+	if _, err := in.Install(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if unit := string(h.fs.files[userUnitPath]); !strings.Contains(unit, "ExecStart=/opt/tailpaw/tailpaw agent run\n") || strings.Contains(unit, "StateDirectory") {
+		t.Errorf("the user unit =\n%s", unit)
 	}
 }
 

@@ -323,6 +323,17 @@ func (s *session) windowsRunningFindings() []Finding {
 			tcpWant = replacePort(tcpWant, o.SSHPort, port)
 		}
 		f = append(f, ports(tcpWant)...)
+	case tcpKnown && tcp[o.SSHPort] && s.controlDenied():
+		// The agent is there and keeps to its account, as a service's
+		// does: nothing is wrong with it, only with who is asking.
+		detail := fmt.Sprintf("The agent's endpoint is in %s, and this process may not read it: it belongs to the account the agent runs as and to the administrators. An agent installed as a service runs as SYSTEM.", s.dataDir())
+		if o.Mode == ModeService {
+			// A service reports to a file, since it has no terminal to
+			// print to; this account can read that much of its directory.
+			detail += fmt.Sprintf(" What it reports is in %s.", pathFor("windows", s.dataDir(), agentLogFile))
+		}
+		f = append(f, warnf(fmt.Sprintf("Something listens on TCP %d, but the agent is not this account's to ask", o.SSHPort), detail, s.deniedFix()))
+		f = append(f, ports(tcpWant)...)
 	case tcpKnown && tcp[o.SSHPort]:
 		f = append(f, unreachableFinding(s.dataDir(), o.SSHPort))
 		f = append(f, ports(tcpWant)...)

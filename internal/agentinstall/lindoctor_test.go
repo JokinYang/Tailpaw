@@ -3,6 +3,7 @@ package agentinstall
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -209,6 +210,26 @@ func TestDoctorLinux(t *testing.T) {
 				{SeverityOK, "The agent is running", "", ""},
 			},
 			notWant: []string{"survives logout", "keeps running after logout", "login"},
+		},
+		{
+			// The unit is up, and its agent answers only those who may
+			// read its data directory, /var/lib/tailpaw, which is root's.
+			// Said as so, with how to ask again: not as an agent that
+			// does not answer.
+			name: "service mode, active, but not this account's to ask",
+			opts: func(o Options) Options { o.Mode = ModeService; return o },
+			setup: func(h *harness) {
+				h.runner.will("systemctl is-enabled tailpaw").out = "enabled\n"
+				h.runner.will("systemctl is-active tailpaw").out = "active\n"
+				h.dialErr = fs.ErrPermission
+			},
+			want: []wantFinding{
+				{SeverityWarn, "not this account's to ask", "/var/lib/tailpaw", "sudo tailpaw agent doctor --mode service"},
+				// Where what it reports can be read: the journal here, a
+				// file in the directory on Windows.
+				{SeverityWarn, "not this account's to ask", "journalctl -u tailpaw", ""},
+			},
+			notWant: []string{"does not answer"},
 		},
 	}
 	for _, tc := range cases {

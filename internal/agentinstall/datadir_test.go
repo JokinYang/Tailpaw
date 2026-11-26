@@ -35,7 +35,8 @@ func TestInstallCarriesTheDataDir(t *testing.T) {
 		t.Errorf("the note on how to start it now does not name the data directory: %q", rep.Notes)
 	}
 
-	// Windows, as a service: the service's command line.
+	// Windows, as a service: the service's command line, and the directory
+	// made for the service's account before the service is registered.
 	in, h = newInstaller(t, "windows", Options{Exe: winTestExe, DataDir: dir, Mode: ModeService}, WithElevated(elevated(true)))
 	rep, err = in.Install(context.Background())
 	if err != nil {
@@ -44,9 +45,12 @@ func TestInstallCarriesTheDataDir(t *testing.T) {
 	if len(h.svc.ops) == 0 || !reflect.DeepEqual(h.svc.ops[0].args, wantArgs) {
 		t.Errorf("the service is started with %q, want %q", h.svc.ops[0].args, wantArgs)
 	}
+	if !reflect.DeepEqual(h.madeDirs, []string{dir}) {
+		t.Errorf("the directory made for the service = %q, want %q", h.madeDirs, []string{dir})
+	}
 	wantSC := `sc.exe create Tailpaw binPath= "\"` + winTestExe + `\" agent run --data-dir \"D:\agent data\"" start= delayed-auto DisplayName= "Tailpaw Agent"`
-	if len(rep.Actions) == 0 || rep.Actions[0].Command != wantSC {
-		t.Errorf("the service step's command = %q, want %q", rep.Actions[0].Command, wantSC)
+	if len(rep.Actions) < 2 || rep.Actions[1].Command != wantSC {
+		t.Errorf("the service step's command = %q, want %q", rep.Actions[len(rep.Actions)-1].Command, wantSC)
 	}
 
 	// The default data directory adds nothing, on either platform.

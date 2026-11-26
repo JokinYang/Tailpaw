@@ -109,6 +109,12 @@ type fakeServices struct {
 	fail map[string]error
 	// runningAfterStart is what Start leaves the service as.
 	runningAfterStart bool
+	// onItsWay is what the status reports say after Start, before the
+	// state Start left the service in: the states a service goes through
+	// as it comes up.
+	onItsWay []string
+	// due is onItsWay, from Start on.
+	due []string
 	// stopState is what Stop leaves it as; "" keeps it as it was.
 	stopState string
 }
@@ -117,7 +123,14 @@ func newServices() *fakeServices {
 	return &fakeServices{fail: map[string]error{}, runningAfterStart: true}
 }
 
-func (s *fakeServices) Status(name string) (ServiceStatus, error) { return s.st, nil }
+func (s *fakeServices) Status(name string) (ServiceStatus, error) {
+	if len(s.due) > 0 {
+		state := s.due[0]
+		s.due = s.due[1:]
+		return ServiceStatus{Exists: true, Running: state == "RUNNING", State: state}, nil
+	}
+	return s.st, nil
+}
 
 func (s *fakeServices) Create(name, exe string, args []string, cfg ServiceConfig) error {
 	s.ops = append(s.ops, svcOp{"create", name, exe, args, cfg})
@@ -142,6 +155,7 @@ func (s *fakeServices) Start(name string) error {
 	if err := s.fail["start"]; err != nil {
 		return err
 	}
+	s.due = s.onItsWay
 	if s.runningAfterStart {
 		s.st.Running, s.st.State = true, "RUNNING"
 	} else {
@@ -221,6 +235,13 @@ type harness struct {
 	runKey *fakeRunKey
 	svc    *fakeServices
 	fs     *fakeFS
+	// madeDirs are the directories the installer would have made for the
+	// service's data, in order. makeDirErr fails that.
+	madeDirs   []string
+	makeDirErr error
+	// dialErr is what reaching the agent's control channel comes to, when
+	// no agent is set up to answer it.
+	dialErr error
 }
 
 // newInstaller builds an Installer for goos on whatever host runs the
@@ -235,7 +256,14 @@ func newInstaller(t *testing.T, goos string, opts Options, extra ...InstallerOpt
 		withEnv(func(string) string { return testPath }),
 		withUser("dev"),
 		WithDialControl(func(context.Context, string) (*protocol.Conn, error) {
+			if h.dialErr != nil {
+				return nil, h.dialErr
+			}
 			return nil, errors.New("connection refused")
+		}),
+		withMakeServiceDir(func(dir string) error {
+			h.madeDirs = append(h.madeDirs, dir)
+			return h.makeDirErr
 		}),
 	}
 	all = append(all, extra...)

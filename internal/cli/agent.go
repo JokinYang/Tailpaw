@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,11 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"tailpaw/internal/agent"
+	"tailpaw/internal/agentinstall"
 	"tailpaw/internal/discover"
+	"tailpaw/internal/winsvc"
 )
 
 // The device side of the command line. `agent run` serves in the
@@ -147,24 +153,21 @@ func newAgentRunCmd(st *state) *cobra.Command {
 			"since getting there takes the pairing string. From then on a new key is enrolled only\n" +
 			"while `tailpaw agent pair` has a window open, and only if it is approved here.\n\n" +
 			"The options given here are remembered, so that the agent runs the same way when the\n" +
-			"login system starts it with no options at all.",
+			"login system starts it with no options at all.\n\n" +
+			"Started by the Windows service manager (`tailpaw agent install --mode service`), it\n" +
+			"runs as that service instead: the manager is told it runs once it serves and\n" +
+			"stops it through the manager, and it reports to agent.log in its data\n" +
+			"directory, since it has no terminal.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := st.dataDir(fc.dataDir)
-			opts, err := loadRunOptions(dir)
+			if winsvc.InService() {
+				// No console, and no Ctrl-C to wait for: the service
+				// manager starts it, stops it, and has to be kept told.
+				return failCmd(st, st.runAsService(cmd, &fc))
+			}
+			dir, opts, err := st.runSetup(cmd, &fc)
 			if err != nil {
 				return failCmd(st, err)
-			}
-			if fc.anyChanged(cmd) {
-				if opts, err = fc.resolve(); err != nil {
-					return failCmd(st, err)
-				}
-				if err := opts.save(dir); err != nil {
-					return failCmd(st, fmt.Errorf("remembering the options in %s: %w", configFile, err))
-				}
-			}
-			if opts.SSHPort <= portOff && opts.RelayPort <= portOff && !opts.WAN {
-				return failCmd(st, errors.New("nothing could reach this device: SSH, the LAN relay and the public relay are all off"))
 			}
 			// toStderr is one writer at a time: the tunnel and the sessions
 			// of a device report from goroutines of their own.
@@ -200,6 +203,133 @@ func newAgentRunCmd(st *state) *cobra.Command {
 	}
 	fc.register(cmd.Flags(), st.opts.agentDir())
 	return cmd
+}
+
+// runSetup is what `agent run` needs before the agent can be built: the
+// data directory, and the options to run with, this run's flags remembered
+// for the starts to come. It makes no agent, so that a start that is not
+// to print, the service manager's, fails in the same words as another.
+func (st *state) runSetup(cmd *cobra.Command, fc *runFlagValues) (string, runOptions, error) {
+	dir := st.dataDir(fc.dataDir)
+	opts, err := loadRunOptions(dir)
+	if err != nil {
+		return "", opts, err
+	}
+	if fc.anyChanged(cmd) {
+		if opts, err = fc.resolve(); err != nil {
+			return "", opts, err
+		}
+		if err := opts.save(dir); err != nil {
+			return "", opts, fmt.Errorf("remembering the options in %s: %w", configFile, err)
+		}
+	}
+	if opts.SSHPort <= portOff && opts.RelayPort <= portOff && !opts.WAN {
+		return "", opts, errors.New("nothing could reach this device: SSH, the LAN relay and the public relay are all off")
+	}
+	return dir, opts, nil
+}
+
+// runAsService is `agent run` as the Windows service manager starts it:
+// under the manager, and reporting to agent.log in the data directory.
+// It returns once the manager has had the agent stopped, or the agent has
+// ended on its own.
+func (st *state) runAsService(cmd *cobra.Command, fc *runFlagValues) error {
+	logf, closeLog := serviceLog(st.dataDir(fc.dataDir))
+	defer closeLog()
+	// stderr and stdout are nowhere in a service. Should anything on the
+	// way to the agent print to them, it lands in the log, and not on a
+	// handle that is not there. What keeps the agent from starting is
+	// said by serviceAgent.
+	saved := st.opts
+	st.opts.Stdout, st.opts.Stderr = serviceWriter{logf}, serviceWriter{logf}
+	defer func() { st.opts = saved }()
+	serve := func(ctx context.Context, ready func()) error {
+		return st.serviceAgent(ctx, func() (string, runOptions, error) { return st.runSetup(cmd, fc) }, fc.verbose, logf, ready)
+	}
+	return winsvc.Run(agentinstall.Name, logf, serve)
+}
+
+// serviceAgent is the agent under the service manager: what setup gives it,
+// run until ctx ends. ready is how the manager hears that the service runs:
+// it hears it once the agent serves, not when the process does, so that a
+// service listed as running serves. Why the agent could not start, or
+// ended badly, is said in the log: the manager is told only a number, and
+// the service has no terminal to print the reason to. An agent that ends
+// because it was asked to has ended cleanly.
+func (st *state) serviceAgent(ctx context.Context, setup func() (string, runOptions, error), verbose bool, logf func(format string, args ...any), ready func()) error {
+	dir, opts, err := setup()
+	if err != nil {
+		logf("agent: it could not start: %v", err)
+		return err
+	}
+	debug := func(string, ...any) {}
+	if verbose {
+		debug = logf
+	}
+	cfg := opts.config(dir, st.opts.Version, logf, debug)
+	var a *agent.Agent
+	cfg.Serving = func() {
+		logf("agent %s: serving; its data is in %s", a.Name(), dir)
+		ready()
+	}
+	a, err = agent.New(cfg)
+	if err != nil {
+		logf("agent: it could not start: %v", err)
+		return err
+	}
+	if err := a.Run(ctx); err != nil {
+		logf("agent: it ended badly: %v", err)
+		return err
+	}
+	return nil
+}
+
+const (
+	// serviceLogFile is where an agent started by the service manager
+	// reports, in its data directory.
+	serviceLogFile = "agent.log"
+	// serviceLogRotate is when it is put aside as agent.log.1, at a start:
+	// a service runs for as long as the machine does, and the one file
+	// would grow for as long.
+	serviceLogRotate = 4 << 20
+)
+
+// serviceLog opens the service's log: agent.log in dir, each line with the
+// time before it. It returns what logs, and what closes the file. When the
+// file cannot be had, what logs keeps quiet: the agent runs on, and it has
+// nowhere else to say anything.
+func serviceLog(dir string) (logf func(format string, args ...any), close func()) {
+	quiet := func(string, ...any) {}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return quiet, func() {}
+	}
+	path := filepath.Join(dir, serviceLogFile)
+	if info, err := os.Stat(path); err == nil && info.Size() >= serviceLogRotate {
+		os.Rename(path, path+".1") //nolint:errcheck // the log goes on in the same file, then
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return quiet, func() {}
+	}
+	var mu sync.Mutex
+	line := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintln(f, time.Now().Format(time.RFC3339)+" "+s) //nolint:errcheck // nowhere to say it
+	}
+	return func(format string, args ...any) { line(fmt.Sprintf(format, args...)) }, func() { f.Close() } //nolint:errcheck
+}
+
+// serviceWriter is the service's log as an io.Writer: each line written to
+// it is a line of the log. What is written without a line end is kept
+// until the end comes.
+type serviceWriter struct {
+	logf func(format string, args ...any)
+}
+
+func (w serviceWriter) Write(p []byte) (int, error) {
+	w.logf("%s", strings.TrimSuffix(string(p), "\n"))
+	return len(p), nil
 }
 
 // runFlagValues are `agent run`'s flags.

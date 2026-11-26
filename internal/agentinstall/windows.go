@@ -71,7 +71,8 @@ func (s *session) installWindows() (Report, error) {
 		if err := s.installService(); err != nil {
 			return s.rep, err
 		}
-		s.note("The service runs in session 0 as the SYSTEM account: it sees no desktop, and its environment and data directory are not yours. Debugging software with a user interface needs user mode.")
+		s.note("The service runs in session 0 as the SYSTEM account: it sees no desktop, and its environment is not yours. Debugging software with a user interface needs user mode.")
+		s.serviceDataNote()
 	default:
 		if err := s.installAutostart(); err != nil {
 			return s.rep, err
@@ -100,6 +101,9 @@ func (s *session) installAutostart() error {
 // tailpaw, and starts it.
 func (s *session) installService() error {
 	in, o := s.inst, s.inst.opts
+	if err := s.serviceDataDirectory(); err != nil {
+		return fmt.Errorf("agentinstall: %w", err)
+	}
 	args := in.runArgs()
 	cfg := ServiceConfig{
 		DisplayName: ServiceDisplayName,
@@ -139,17 +143,42 @@ func (s *session) installService() error {
 	return nil
 }
 
+// serviceDataDirectory makes the directory the service keeps its data in
+// when it is not there yet, for SYSTEM and the administrators alone. The
+// service runs as SYSTEM, and where it is put (ServiceDataDir) is under
+// ProgramData, which lets every user read what is below it: the device's
+// keys would be every user's to read.
+func (s *session) serviceDataDirectory() error {
+	dir := s.inst.opts.serviceDataDir(s.inst.goos)
+	if dir == "" {
+		return nil
+	}
+	command := fmt.Sprintf(`icacls "%s" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`, dir)
+	if err := s.step("Make the service's data directory "+dir+", for SYSTEM and administrators only", command, func(*Action) error {
+		return s.inst.makeServiceDir(dir)
+	}); err != nil {
+		return fmt.Errorf("making the service's data directory %s: %w", dir, err)
+	}
+	return nil
+}
+
 // startService starts the service and waits until its manager reports it
-// running: the manager accepts a start long before the process has
-// convinced it, and one that never does is dropped after half a minute.
-// Convincing it is the agent's own job: started as a service, it has to
-// talk to the service manager, which is not the same as running in the
-// foreground.
+// running. Running means serving: the agent has the manager told so once
+// its listeners are up, and one that dies before then is reported stopped.
+// The manager accepts a start long before the process has convinced it,
+// and one that never does is given up after half a minute. Convincing it is
+// the agent's own job (internal/winsvc): a process the manager started that
+// never introduces itself is listed as stopped while it runs on. That is
+// what the agent was, before it did.
 func (s *session) startService() error {
 	if err := s.inst.services.Start(Name); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(serviceStartWait)
+	// Stopped is believed once the service has looked so for startSettle.
+	// What the manager reports is the last the service told it, and right
+	// after the start the new process may not have said anything yet.
+	var stoppedSince time.Time
 	for {
 		st, err := s.inst.services.Status(Name)
 		if err != nil {
@@ -159,8 +188,16 @@ func (s *session) startService() error {
 		case st.Running:
 			return nil
 		case strings.EqualFold(st.State, "STOPPED"):
-			return errors.New("the service stopped without ever reporting that it runs; the Windows event log (System, source Service Control Manager) says why")
-		case !time.Now().Before(deadline):
+			if stoppedSince.IsZero() {
+				stoppedSince = time.Now()
+			} else if time.Since(stoppedSince) >= startSettle {
+				return fmt.Errorf("the service stopped without ever reporting that it runs; %s and the Windows event log (System, source Service Control Manager) say why",
+					pathFor("windows", s.inst.dataDir(), agentLogFile))
+			}
+		default:
+			stoppedSince = time.Time{}
+		}
+		if time.Now().After(deadline) {
 			return fmt.Errorf("the service did not report that it runs within %s", serviceStartWait)
 		}
 		select {
@@ -170,6 +207,10 @@ func (s *session) startService() error {
 		}
 	}
 }
+
+// startSettle is how long a service has to look stopped after its start
+// before it is believed stopped. A variable, for the tests to shorten.
+var startSettle = 2 * time.Second
 
 // installFirewall creates the two inbound rules. That needs an
 // administrator, and a user mode install usually has none: the rules are

@@ -3,6 +3,7 @@ package agentinstall
 import (
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,7 +22,52 @@ func init() {
 		in.elevated = tokenElevated
 		in.runKey = regRunKey{}
 		in.services = scmServices{}
+		in.makeServiceDir = makeServiceDir
 	}
+	serviceRegistered = func() bool {
+		st, err := (scmServices{}).Status(Name)
+		return err == nil && st.Exists
+	}
+}
+
+// makeServiceDir makes dir when it is not there yet, for SYSTEM and the
+// Administrators alone and with nothing inherited from the directories
+// above it. A directory that is there is somebody's, and is left as they
+// made it.
+//
+// It has to be made with care. ProgramData, under which the service's data
+// goes (ServiceDataDir), lets every user read what is below it, and the
+// agent's own 0600 is only the read-only attribute on Windows: inherited
+// rights are the protection, and these are set here, before anything is
+// written into it.
+func makeServiceDir(dir string) error {
+	if info, err := os.Stat(dir); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s is a file, not a directory", dir)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return protectDir(dir)
+}
+
+// protectDir gives dir to SYSTEM and the Administrators, fully and for
+// what is put into it, and to nobody else: the access list is replaced and
+// marked protected, so that nothing is inherited from above.
+func protectDir(dir string) error {
+	// No gaps between the parts: the string is read as it is spelled.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
 // tokenElevated reads TokenElevation off the process token. It is what

@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"tailpaw/internal/agent"
+	"tailpaw/internal/agentinstall"
 	"tailpaw/internal/client"
 	"tailpaw/internal/clients"
 	"tailpaw/internal/protocol"
@@ -427,6 +429,16 @@ func newAgentStartCmd(st *state) *cobra.Command {
 					fmt.Fprintln(w, "The agent is already running.")
 				}))
 			}
+			// A service is started by its manager, which then knows it
+			// runs and can stop it; one more process would be neither,
+			// and would lose the ports to it or take them from it.
+			if st.opts.ServiceRegistered != nil && st.opts.ServiceRegistered() {
+				return failCmd(st, &client.Error{
+					Code:    client.ErrUnsupported,
+					Message: "the agent on this machine is installed as the service " + agentinstall.Name,
+					Hint:    "start it through its manager instead: " + serviceStartCommand(),
+				})
+			}
 			exe, err := os.Executable()
 			if err != nil {
 				return failCmd(st, err)
@@ -456,6 +468,15 @@ func newAgentStartCmd(st *state) *cobra.Command {
 	dir.register(cmd, st)
 	cmd.Flags().BoolVar(&plain, "plain", false, "Windows: start as a plain detached process, without the headless console host")
 	return cmd
+}
+
+// serviceStartCommand is how the Tailpaw service is started by hand on
+// this platform.
+func serviceStartCommand() string {
+	if runtime.GOOS == "windows" {
+		return "Start-Service " + agentinstall.Name + ", from an administrator window"
+	}
+	return "sudo systemctl start tailpaw"
 }
 
 // agentRunning reports whether an agent serves dataDir, and its status.
