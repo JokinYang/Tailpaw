@@ -439,29 +439,36 @@ func (s *probeSock) send(ctx context.Context, keyFP [32]byte, logf func(string, 
 }
 
 // askAgain sends once more every probe of this socket that no announce has
-// echoed. A probe is one datagram, and datagrams are lost: on a Wi-Fi, and
-// measured on no more than a virtual switch between two systems on one
-// machine (spikes.md, the 66th item). A round collects for its whole
-// Timeout anyway, so the second asking costs nothing when the first was
-// answered, since then there is nothing to ask again.
-func (s *probeSock) askAgain(ctx context.Context, keyFP [32]byte, logf func(string, ...any)) {
+// echoed, and returns what it asked. A probe is one datagram, and datagrams
+// are lost: on a Wi-Fi, and measured on no more than a virtual switch
+// between two systems on one machine (spikes.md, the 66th item). A round
+// collects for its whole Timeout anyway, so the second asking costs nothing
+// when the first was answered, since then there is nothing to ask again.
+func (s *probeSock) askAgain(ctx context.Context, keyFP [32]byte, logf func(string, ...any)) []probeDest {
 	var silent []probeDest
 	for _, d := range s.dests {
 		if !s.answered[d.nonce] {
 			silent = append(silent, d)
 		}
 	}
-	switch len(silent) {
-	case 0:
-		return
-	case len(s.dests):
-		// Nothing on this socket's network answered, as nothing does on
-		// the loopback of a machine that runs no agent: that is what a
-		// network without a device looks like, and not worth a line.
-	default:
-		logf("discover: %s: %d of %d probes not answered; asking again", s.local, len(silent), len(s.dests))
-	}
 	s.transmit(ctx, silent, keyFP, logf)
+	return silent
+}
+
+// saidAgain is what came of the second asking, said once the round is over,
+// and only when it made a difference. An address a device has left is asked
+// twice in every round until it is forgotten, and a network with no device
+// on it answers nothing either time: neither is news.
+func (s *probeSock) saidAgain(asked []probeDest, logf func(string, ...any)) {
+	rescued := 0
+	for _, d := range asked {
+		if s.answered[d.nonce] {
+			rescued++
+		}
+	}
+	if rescued > 0 {
+		logf("discover: %s: %d of %d probes answered only when asked again", s.local, rescued, len(asked))
+	}
 }
 
 // transmit sends a probe to each of dests.
@@ -489,11 +496,13 @@ func (s *probeSock) transmit(ctx context.Context, dests []probeDest, keyFP [32]b
 }
 
 // collect reads the announces that come to this socket until Timeout has
-// passed since its probes were sent. Half way through, askAgain.
+// passed since its probes were sent. Half way through, askAgain; at the end,
+// what that came to.
 func (s *probeSock) collect(ctx context.Context, run *probeRun, keyFP [32]byte, logf func(string, ...any)) {
 	buf := make([]byte, readBuf)
 	end := s.sent.Add(run.timeout)
 	again := s.sent.Add(run.timeout / 2)
+	var askedAgain []probeDest
 	for {
 		deadline := end
 		if !again.IsZero() {
@@ -507,10 +516,11 @@ func (s *probeSock) collect(ctx context.Context, run *probeRun, keyFP [32]byte, 
 			}
 			if isTimeout(err) {
 				if again.IsZero() {
+					s.saidAgain(askedAgain, logf)
 					return
 				}
 				again = time.Time{}
-				s.askAgain(ctx, keyFP, logf)
+				askedAgain = s.askAgain(ctx, keyFP, logf)
 				if ctx.Err() != nil {
 					return
 				}

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -99,6 +100,32 @@ func unusedPort(t *testing.T) int {
 	port := c.LocalAddr().(*net.UDPAddr).Port
 	c.Close()
 	return port
+}
+
+// logLines is a Logf that keeps what it is given, for a test to look at.
+// The prober logs from goroutines of its own, one writer at a time here.
+type logLines struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logLines) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+// with is what was logged that says word.
+func (l *logLines) with(word string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var found []string
+	for _, line := range l.lines {
+		if strings.Contains(line, word) {
+			found = append(found, line)
+		}
+	}
+	return found
 }
 
 func TestProberFindsResponder(t *testing.T) {
@@ -654,7 +681,8 @@ func TestProberAsksAgainWhatWasNotAnswered(t *testing.T) {
 		return [][]byte{mustAnnounce(t, Announce{Nonce: p.Nonce, Device: a.dev})}
 	}
 	port := startFakeAgent(t, a)
-	p := &Prober{Port: port, Timeout: 400 * time.Millisecond, Interfaces: noInterfaces, Logf: testLogf(t, "prober")}
+	var logs logLines
+	p := &Prober{Port: port, Timeout: 400 * time.Millisecond, Interfaces: noInterfaces, Logf: logs.logf}
 
 	began := time.Now()
 	results, err := p.Probe(context.Background(), [32]byte{})
@@ -684,6 +712,10 @@ func TestProberAsksAgainWhatWasNotAnswered(t *testing.T) {
 	if took < p.Timeout/2 || took > p.Timeout+200*time.Millisecond {
 		t.Errorf("the round took %v, want about its %v", took, p.Timeout)
 	}
+	// Said at the end of the round, since it made the difference.
+	if said := logs.with("asked again"); len(said) != 1 || said[0] != "discover: 127.0.0.1: 1 of 1 probes answered only when asked again" {
+		t.Errorf("the log says %q of the second asking", said)
+	}
 }
 
 // TestProberAsksTwiceAtMost: what never answers is asked once more, and
@@ -692,7 +724,8 @@ func TestProberAsksTwiceAtMost(t *testing.T) {
 	a := &fakeAgent{dev: testDevice("silent")}
 	a.reply = func(Probe, int) [][]byte { return nil }
 	port := startFakeAgent(t, a)
-	p := &Prober{Port: port, Timeout: 300 * time.Millisecond, Interfaces: noInterfaces, Logf: testLogf(t, "prober")}
+	var logs logLines
+	p := &Prober{Port: port, Timeout: 300 * time.Millisecond, Interfaces: noInterfaces, Logf: logs.logf}
 
 	began := time.Now()
 	results, err := p.Probe(context.Background(), [32]byte{})
@@ -705,6 +738,11 @@ func TestProberAsksTwiceAtMost(t *testing.T) {
 	}
 	if took > p.Timeout+200*time.Millisecond {
 		t.Errorf("the round took %v, want about its %v", took, p.Timeout)
+	}
+	// It made no difference here, so it is not news: an address a device
+	// has left would otherwise be a line in every round.
+	if said := logs.with("asked again"); len(said) != 0 {
+		t.Errorf("the log says %q of a second asking that came to nothing", said)
 	}
 }
 
