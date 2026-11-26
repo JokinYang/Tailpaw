@@ -42,7 +42,7 @@ $ claude mcp add tailpaw -- tailpaw mcp
 - **端口转发**：`forward`，把设备的回环服务映射到本地。
 - **交互终端**：`tailpaw ssh`；对 agent 提供分步驱动的终端任务。
 - **MCP**：23 个工具，stdio 传输，返回与 CLI `--json` 相同的结构。
-- **安装与自检**：`agent install`（登录自启 + 防火墙）、`doctor`。
+- **安装与自检**：`agent install`（登录自启 + 防火墙；`--mode service` 装成系统服务，给无人值守的机器）、`doctor`。
 
 ## 文档
 
@@ -64,4 +64,4 @@ $ scripts/build.sh v0.1.0                     # 发布构建：bin/tailpaw-{wind
 
 ## 状态
 
-功能里程碑 M0–M9 的实现与自动化测试已完成，并用发布件在 Windows 11 主机与 WSL2 Ubuntu 20.04 两套系统之间做了实机验收——局域网直连与内嵌中继隧道、发现与配对、后台任务、文件、终端、MCP、系统自带的 OpenSSH 客户端对接——数据与结论见 [docs/spikes.md](docs/spikes.md)。还需要人来做的验证——真实的 `tailpaw agent install`、两台物理机器断外网互连、跨网络经公网中继、systemd 用户单元、Windows 10、登录自启的会话里能否调试带界面的程序——见 spikes.md 的「待实机验证」一节。
+功能里程碑 M0–M9 的实现与自动化测试已完成，并用发布件在 Windows 11 主机与 WSL2 Ubuntu 20.04 两套系统之间做了实机验收——局域网直连与内嵌中继隧道、发现与配对、后台任务、文件、终端、MCP、系统自带的 OpenSSH 客户端对接——数据与结论见 [docs/spikes.md](docs/spikes.md)。**还没有在真机器上验收过的两处**：一是以系统服务运行（`agent install --mode service`）。它对着服务管理器的替身和手写的状态机测过，但 agent 向真正的服务管理器报到、systemd 的系统单元这两步需要有管理员权限的人来跑，步骤在 spikes.md 的「待实机验证」一节里；在那之前请用默认的登录自启。二是组播发现（`--multicast`）：两头都接上了，回环上的测试在两个系统上都通过，但在真机器上还没有观察到一次组播应答。其余还需要人来做的验证——真实的 `tailpaw agent install`、两台物理机器断外网互连、跨网络经公网中继、systemd 用户单元、Windows 10、登录自启的会话里能否调试带界面的程序——也在那一节。

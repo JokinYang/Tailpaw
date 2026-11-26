@@ -53,6 +53,8 @@ Paired "bench-01". It answers over lan-direct: try `tailpaw info bench-01`.
 
 不在同一局域网时，用配对串而不是 `--lan`：`tailpaw add --stdin`（粘贴后回车），或 `tailpaw add 'tailpaw://v1?…'`。
 
+设备给每把钥匙起一个名字。`--name` 给的名字（不给就是这台电脑的主机名）已经被别的钥匙占着时——这台电脑的钥匙丢了、重新开始，或者两台机器同名——设备把这把登记成 `名字-2`，`add` 会说一句 `The device calls this computer "laptop-2", since it already has a client called "laptop".`；`--json` 的结果里是 `paired_as`。
+
 然后：
 
 ```console
@@ -63,15 +65,18 @@ $ tailpaw exec --shell cmd bench-01 -- "dir"
 
 ## 2. 连接是怎么建立的
 
-本地同时尝试三条路，谁先完成握手就用谁：局域网直连 SSH（`lan-direct`）、经设备内嵌中继的隧道（`tunnel-lan`）、经公网中继的隧道（`tunnel-wan`）。你通常不用管它；要限定时有三个全局标志：
+本地同时尝试三条路，谁先完成握手就用谁：局域网直连 SSH（`lan-direct`）、经设备内嵌中继的隧道（`tunnel-lan`）、经公网中继的隧道（`tunnel-wan`）。你通常不用管它；要限定时有这几个全局标志：
 
 | 标志 | 作用 |
 |---|---|
 | `--path lan-direct,tunnel-lan` | 只走这些路 |
 | `--offline` | 不用公网中继（断外网的局域网） |
 | `--no-discover` | 不向局域网探测设备在哪 |
+| `--multicast` | 探测时也向组播组 `239.255.47.47` 发探针；设备上的 agent 也要带 `--multicast` 才应答。给广播过不去的网络用，默认关着（Wi-Fi 上组播丢得比广播多）。这一项目前只在回环上测过，还没有在两台真机器之间验证到 |
 
-局域网里找设备：`tailpaw discover`。广播只在同一广播域内有效；跨网段靠记住的地址或 `<主机名>.local`。它听 `--timeout` 这么久（默认 1.5 秒），本机上跑着的 agent 也会被找到。一台设备有几个网络连接，就从几个地址各应答一次：屏幕上、`--json` 里和 MCP 的 `discover_devices` 都是**一台设备一条**，它的各个地址列在 `answers`（MCP 里是 `addresses`）里，最快应答的在前。
+局域网里找设备：`tailpaw discover`。广播只在同一广播域内有效；跨网段靠记住的地址或 `<主机名>.local`。一个探针就是一个 UDP 数据报，会丢：每轮收集到一半时，还没人应答的探针再发一次。它听 `--timeout` 这么久（默认 1.5 秒），本机上跑着的 agent 也会被找到。一台设备有几个网络连接，就从几个地址各应答一次：屏幕上、`--json` 里和 MCP 的 `discover_devices` 都是**一台设备一条**，它的各个地址列在 `answers`（MCP 里是 `addresses`）里，最快应答的在前。
+
+**设备的地址变了**，不用重新配对。本地记住每台设备最近的几个地址；连接时如果上次成功已是 10 分钟前，就一边连接一边在局域网上探测，连不上且设备没有应答，就按探测到的新地址再连一次，新地址排到最前面。代价是地址变化之后的第一条命令慢 2–4 秒。`tailpaw mcp` 的连接也是这样：设备换了地址之后，下一次工具调用自己找过去，不用重启 MCP 服务器。两个限制：设备换到另一个广播域时，只能靠记住的地址或 `<主机名>.local` 找；`--no-discover` 会把探测关掉。
 
 这几个时长旗标——`exec --timeout`、`exec --wait`、`output --wait`、`discover --timeout`——写法相同：裸数字是秒，也接受 `250ms`、`2m` 这样带单位的；不能为负，大得放不下的数字按最长计。`exec --timeout` 不给就是设备的默认值（1 小时，上限 7 天）。
 
@@ -131,7 +136,7 @@ $ ssh -i ~/.config/tailpaw/id_ed25519 -p 47474 -N -L 8080:127.0.0.1:8080 me@192.
 - **私钥**在本地数据目录下，叫 `id_ed25519`，是 OpenSSH 格式：Windows 上是 `%APPDATA%\tailpaw\id_ed25519`，Linux 上是 `~/.config/tailpaw/id_ed25519`；设了 `TAILPAW_HOME` 就在它下面。OpenSSH 要求私钥只有你自己能读，放在默认位置时继承来的权限正好如此。
 - **主机密钥**只认配对时钉住的那一个。把 `ssh-keyscan` 取到的密钥写进一个 `known_hosts` 文件，先确认它的指纹和 `tailpaw info` 显示的一致，再用 `StrictHostKeyChecking=yes` 连；不一致就说明回答的不是那台设备。端口不是 22 时 `ssh-keyscan` 输出的行本来就是 `[主机]:端口 类型 密钥`，原样写进去即可。
 - **用户名**随意：设备认的是钥匙。
-- **端口转发**只能到设备自己的回环地址，和 `tailpaw forward` 一样；别的目标一律被拒，`ssh` 那边看到的是 `open failed: administratively prohibited: tailpaw: only this device's own loopback services can be forwarded to`。
+- **端口转发**只能到设备自己的回环地址，和 `tailpaw forward` 一样；别的目标一律被拒，`ssh` 那边看到的是 `open failed: administratively prohibited: tailpaw: only this device's own loopback services can be forwarded to`。所以只绑在设备某个局域网地址上（而不是 `0.0.0.0`）的开发服务器转发不到：让它监听 `0.0.0.0`，或者在同一个局域网里直接连它的局域网地址。`tailpaw info` 的 `forwarding` 一行和 `device_info` 的 `forwarding` 字段说的就是这个。
 - 这样连只走**局域网直连**这一条路：隧道在 `tailpaw` 进程里面，没有对外的代理或端口，系统 ssh 进不去。只能经隧道到达的设备，先 `tailpaw forward <设备> 0:47474`，再用 `ssh -p` 连它打印出来的本地端口。写 `0:` 是因为不带本地端口时本地与远端同号，本机也跑着 agent 的话 47474 已被占用，`0:` 让它挑一个空闲的。`known_hosts` 里记的是设备的地址时，加 `-o HostKeyAlias=<设备地址>:47474`。
 - **Windows 设备上的绝对路径**写成 `/C:/Users/x`。OpenSSH 9 起的 `scp` 默认走 SFTP 协议，设备这边也给 `C:/…`、`C:\…` 补上了开头的斜杠，所以 `scp log.txt me@设备:C:/temp/` 能用；Linux 上的 `sftp` 客户端却把 `C:/…` 当成相对路径，在客户端自己那一侧拼上远端工作目录，设备管不了，对它一律写 `/C:/…`。
 
@@ -156,7 +161,7 @@ $ ssh -i ~/.config/tailpaw/id_ed25519 -p 47474 -N -L 8080:127.0.0.1:8080 me@192.
 
 错误码是稳定的，程序应按 `error.code` 分支，不要匹配文字：`device_not_found`、`unreachable`、`host_key_mismatch`、`auth_failed`、`pairing_required`、`timeout`、`remote_error`、`unsupported`、`invalid_request`、`file_error`、`canceled`。设备上的任务满额时不会报错，新任务排队，见 `exec` 的移交。`ok` 与退出码总是一致；设备上的命令失败不算调用失败，`exec --json` 仍是 `ok: true`、以 0 退出。
 
-`-v` 是全局旗标，对 `exec`、`start` 要写在设备名之前，设备名之后的都归命令。它把设备是怎么被找到、每条路各是什么结果写到 stderr，`-vv` 再加上隧道自身的诊断；stdout 上的 `--json` 不受影响。`tailpaw mcp` 不看这两个旗标：它本来就把连接过程写到 stderr，隧道自身的诊断在它下面没有。`--no-discover` 对它也是多余的，MCP 的连接从不在后台探测局域网，`discover_devices` 工具自己负责发现。
+`-v` 是全局旗标，对 `exec`、`start` 要写在设备名之前，设备名之后的都归命令。它把设备是怎么被找到、每条路各是什么结果写到 stderr，`-vv` 再加上隧道自身的诊断；stdout 上的 `--json` 不受影响。`tailpaw mcp` 不看这两个旗标：它本来就把连接过程写到 stderr，隧道自身的诊断在它下面没有。`--no-discover` 对它同样有效（关掉之后设备换了地址就得重启 MCP 服务器）；默认情况下 MCP 的连接和命令行一样，连不上时在局域网上找一次再试。`discover_devices` 工具则是显式的发现。
 
 ## 6. 接入 MCP（Claude Code、Cursor 等）
 
@@ -186,11 +191,15 @@ Cursor 在 `.cursor/mcp.json` 里写 `{"mcpServers": {"tailpaw": {"command": "ta
 | `tailpaw agent doctor` | 用浅显的话检查并解释问题 |
 | `tailpaw agent firewall [--remove]` | 只管防火墙规则，只在 Windows 上有用 |
 
-`agent run` 的常用选项：`--name`、`--ssh-port`、`--relay-port`、`--lan-mode direct|both|tunnel`、`--discovery open|hidden|off`、`--no-wan`（不连公网中继）、`--derp-region`、`--derpmap-url`。其余的：`--data-dir` 换数据目录，`--bind` 只在某个网络地址上服务，`--discover-port` 换发现的 UDP 端口，`--multicast` 也应答组播探针，`--shell` 指定普通 SSH 会话用的 shell，`--verbose` 打印隧道的诊断。三个监听和公网中继全关掉的组合会被拒绝：那样没有任何东西能连上它。
+`agent run` 的常用选项：`--name`、`--ssh-port`、`--relay-port`、`--lan-mode direct|both|tunnel`、`--discovery open|hidden|off`、`--no-wan`（不连公网中继）、`--derp-region`、`--derpmap-url`。其余的：`--data-dir` 换数据目录，`--bind` 只在某个网络地址上服务，`--discover-port` 换发现的 UDP 端口，`--multicast` 也应答组播探针（本地要加 `tailpaw --multicast discover` 才会发），`--shell` 指定普通 SSH 会话用的 shell，`--verbose` 打印隧道的诊断。三个监听和公网中继全关掉的组合会被拒绝：那样没有任何东西能连上它。
 
 `install`、`uninstall`、`firewall` 都带 `--dry-run`：只打印将要做什么，不改动任何东西。`install` 和 `firewall` 另有 `--ssh-port`、`--relay-port`（Windows 的防火墙规则覆盖的是这两个端口之间的整段，所以前者不能大于后者）和 `--firewall-profile`：默认 `private,domain`，`any` 表示所有网络，也可以给 `public`、`private`、`domain` 的逗号列表。`--mode service` 在 Linux 上还可以用 `--service-user` 指定服务跑在哪个账户下（默认 root）。`doctor` 接受同一组旗标（`--mode`、`--firewall-profile`、两个端口、`--data-dir`），按它们来判断，它给出的安装命令也原样带上这些设置。
 
 **关于安装**。默认的 `user` 模式不需要管理员：Windows 写当前用户的 Run 键，Linux 写 systemd 用户单元。`--mode service` 注册系统服务（需要管理员/root），Windows 上以 SYSTEM、Linux 上以 root 的身份运行，在会话 0 / 没有桌面，调不了有界面的程序。Windows 的防火墙规则需要管理员；没有管理员时它们被跳过，Windows 会在 agent 第一次监听时弹出「允许访问」——**点「允许」**。点「取消」会让 Windows 生成阻止规则，之后局域网完全连不上，`doctor` 能认出来。
+
+**服务模式的数据在别处**。服务跑在它自己的账户下，数据不放在你这个账户的目录里：Windows 上是 `C:\ProgramData\tailpaw\agent`，Linux 上是 `/var/lib/tailpaw`（都可以用 `--data-dir` 改）。要给这样一台设备配对、看它的状态或停掉它，得指明这个目录，并且带上相应的权限——管理员窗口里的 `tailpaw agent pair --data-dir "C:\ProgramData\tailpaw\agent"`，或者 `sudo tailpaw agent pair --data-dir /var/lib/tailpaw`；`doctor` 同理（`tailpaw agent doctor --mode service`），否则它只能说服务在运行，问不到 agent 本身。Windows 的服务没有终端，它报告的东西写在数据目录下的 `agent.log` 里；Linux 的服务照常写到标准错误，在日志里看（`sudo journalctl -u tailpaw`）。Windows 的服务被列成「正在运行」时，agent 的监听已经都起来了；起不来的话它很快就显示「已停止」，`install` 把这次安装判为失败，原因在 `agent.log` 里。启动和停止服务走系统的服务管理器：`Start-Service Tailpaw` / `Stop-Service Tailpaw`，`sudo systemctl start tailpaw` / `sudo systemctl stop tailpaw`；`tailpaw agent start` 碰到装成了服务的设备会提醒你这一点，而不是再起一个进程。Windows 上这个目录如果是安装时新建的，只有 SYSTEM 和管理员能读（`ProgramData` 默认让所有用户可读，安装时把它收紧了）。
+
+**崩溃之后**。Linux 的单元写了 `Restart=on-failure`：agent 自己退出（不是被 `systemctl stop` 停掉的）3 秒后被重新拉起，两种模式都是。Windows 上没有这样的设置：登录自启的 agent 只在登录时启动，系统服务崩了也停在原地，要到下一次开机或者手动 `Start-Service Tailpaw`。要让它失败后自己起来，在管理员窗口里设一次：`sc.exe failure Tailpaw reset= 86400 actions= restart/5000/restart/5000/restart/5000`（安装器不替你设；删除服务时这个设置一并消失）。两种系统上，起不来的 agent 为什么起不来，Linux 看 `journalctl`，Windows 的服务看数据目录下的 `agent.log`。
 
 `install` 装完不等你下次登录：agent 没在跑就把它启动起来，已经在跑的不动；`--json` 的结果里 `agent_running` 说它现在是否在跑，启动失败时另有 `start_error`。
 
@@ -214,7 +223,7 @@ Linux 上用户模式的单元随你登录而启动，也**随你登出而停止
 
 后四个只给测试和测量用，程序本身只认 `TAILPAW_HOME`。
 
-默认位置：Windows `%APPDATA%\tailpaw\agent\` 与 `%APPDATA%\tailpaw\`；Linux `~/.config/tailpaw/agent/` 与 `~/.config/tailpaw/`。设备侧的数据是身份所在，删掉它等于恢复出厂——所有客户端都要重新配对。
+默认位置：Windows `%APPDATA%\tailpaw\agent\` 与 `%APPDATA%\tailpaw\`；Linux `~/.config/tailpaw/agent/` 与 `~/.config/tailpaw/`。以系统服务运行时 agent 的数据不在这里：Windows 上是 `C:\ProgramData\tailpaw\agent\`，Linux 上是 `/var/lib/tailpaw/`（见上面「服务模式的数据在别处」）。设备侧的数据是身份所在，删掉它等于恢复出厂——所有客户端都要重新配对。
 
 ## 9. 排错
 
@@ -248,3 +257,5 @@ MCP 这一遍（`scripts/mcp-smoke.py`，也可以单独对一个配对好的设
 - Windows 上非交互命令通过 PowerShell 的 `-EncodedCommand` 下发，在开了严格脚本监控的环境里可能触发告警。
 - 经公网中继时，端口转发与文件传输的速度受中继限速影响。
 - 同一条输出流里混用两种编码无法正确解码。
+- **两台设备同名时只能留一台。** 本地按名字记住设备，`tailpaw exec <名字>` 也按名字找：`discover` 会列出两行同名的，给第二台配对（`add --lan` 或配对串）会悄悄顶掉第一台的条目，本地工具就忘了它（设备那边仍然认这台电脑的钥匙）。所以给每台设备起一个局域网里唯一的名字：`tailpaw agent run --name <名字>`。设备名默认取主机名，克隆出来的虚拟机很容易撞。
+- 隧道的客户端用完后，设备要到最后一次会话约 9 分钟后才回收它在 WireGuard 里的那部分（上游 wireguard-go 的回收周期），期间每条连接占着两个 goroutine。不再累积，但也不是立刻还回去。

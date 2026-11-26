@@ -150,6 +150,22 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 | 设备用完客户端之后忘掉它 | 客户端限定 `tunnel-lan` 连着执行三条命令；agent（`--verbose`）的日志里「收到宣告」9 次，12 秒后「忘掉客户端」9 次 |
 | 用户自己的历史文件 | WSL 的 `.zsh_history`、`.python_history`、`.viminfo`、`.bash_history` 和 Windows 的 `.python_history`、`.viminfo`、`ConsoleHost_history.txt`、nvim 的 shada，在全部测试、竞态检测和这几遍冒烟前后逐字节相同 |
 
+**2026-11-26 第四轮之后的复验**（两边的发布件都用提交 `c56b861` 重新构建；Windows 版 sha256 `8e520ee3…`，Linux 版 `9d606eca…`）。这一轮的验收不止做了一遍：第一次配对就抓到第 66、67 项，修完之后又从 `-v` 的诊断里看到第 68 项。下表是最后一遍：
+
+| 场景 | 结果 |
+|---|---|
+| 自动化（最后一遍，开着 `TAILPAW_TEST_PTY=1`、`TAILPAW_TEST_START=1`） | Windows 全量 19 个包、Linux 全量 18 个包（二进制都是现编的；`winsvc` 只有 Windows 的测试）、用系统自带 OpenSSH 的对接 3 项、Windows 上的竞态检测 15 个包、Linux 上的竞态检测 5 个包，全部通过；`gofmt`、`go vet` 干净 |
+| OpenSSH 9.5（Windows）→ Windows 设备；OpenSSH 8.2（Linux）→ Windows 设备 | Windows 上 10 段、Linux 上 9 段（8.2 没有 SFTP 协议的 `scp`）全部通过，Linux 那一遍另核对了主机密钥与配对时钉住的指纹一致；到非回环的转发被拒 |
+| `discover --json` | 一台设备一条：Windows 客户端看到 `win-bench` 的 6 个地址，WSL 的客户端看到 4 个 |
+| MCP：`scripts/mcp-smoke.py`，Windows 客户端 → Windows 设备；Linux 客户端 → Windows 设备 | 各 50 项通过、0 失败、0 跳过。MCP 的连接现在默认会探测（第 57 项），这两遍走的就是这条默认路径 |
+| `scripts/smoke.sh --mcp`，Linux 发布件 | 命令行 13 项 + MCP 50 项全部通过 |
+| `tailpaw info` 与 `device.info` | 文字多一行「只转发到设备自己的回环服务」；JSON 里是 `forwarding{loopback_only, note}`（第 61 项） |
+| 设备用完客户端之后忘掉它 | 客户端限定 `tunnel-lan` 连着执行三条命令；agent（`--verbose`）的日志里「收到宣告」9 次，12 秒后「忘掉客户端」9 次 |
+| 探针丢了再问一次（第 66、68 项） | WSL → 主机：没有记住任何地址的新客户端 40 轮全部找得到；已配对的客户端 40 轮与 60 轮全部找得到，靠广播应答的分别是 38 轮与 57 轮，其余靠记住的地址。已配对的客户端每一轮都有一个记住的地址问不到应答，再问一次也问不到，设备这边没有丢（那段时间它的日志里没有限速的记录）。Windows 客户端探自己这台设备时相反：`-v` 下每轮都有「再问一次才应答」，设备的日志里同时有「over the reply rate」（第 68 项）。修之前，同样的 WSL 客户端 12 轮里有 2 轮连广播的应答都没有。隔了二十多分钟没探测之后的第一轮，这一次抓包是 2 个探针、34 毫秒后 2 个应答。这段轮数统计用的是 `6526312` 的发布件：探测的逻辑与最终提交相同，之后只改了日志 |
+| 组播发现（第 60 项） | 这台机器上一次组播应答也没有观察到：Windows 客户端带 `--multicast` 探自己这台设备三轮，应答全部来自单播（记住的地址和回环）；WSL 带两轮，应答来自单播和广播 |
+| `add --lan` 名字被占（第 67 项） | 没有在发布件上重做这一幕（WSL 的客户端已经配过对）；它由两个自动化测试钉住 |
+| 用户自己的历史文件 | 两遍验收脚本各自在前后算了哈希：Windows 的 `.python_history`、`.viminfo`、`ConsoleHost_history.txt`、nvim 的 shada，WSL 的 `.zsh_history`、`.python_history`、`.viminfo`、`.bash_history`，都没有变 |
+
 **系统自带的 OpenSSH 客户端**（第 35 项，M1）。客户端用的都是 Tailpaw 本地工具的私钥；设备的主机密钥先与配对时钉住的指纹核对过；传输的文件逐字节相同。
 
 | 客户端 → 设备 | `ssh` 命令、stdin | `sftp` | `scp`（SFTP 协议） | `scp`（旧协议） | `-L` 到设备回环 | `-L` 到非回环 |
@@ -187,20 +203,76 @@ tailcat 服务端为每个客户端节点公钥只维护一条路径。由此测
 
 第 54 项还有一条教训。给 Linux 交叉编译测试程序时，MSYS 的路径转换让产物落进了仓库的 `tmp/`，一次「全量回归」跑的其实是几个小时前的旧测试程序：结果不算数，旧的测试还往用户的 `~/.zsh_history` 里写了 5 行、又写了一次 `~/.viminfo`（没有清理，留给用户决定）。跑测试之前先确认二进制是刚编译的。
 
+第四轮（2026-11-26，夜里）：回过头对照实施计划逐条核对，加上两个提问——设备换了地址能不能感知、两台设备同名怎么区分。上一轮收尾时说的是「都完成了」，这一轮查出来的下面几项说明那句话说早了。最要紧的是服务模式：它只拿服务管理器的替身测过，真机器上的那一面从来没有接通过。第 64、65 项是复验这一轮改动时又读代码与文档抓到的；第 66、67 项是用重新构建的发布件在两套系统之间重做验收时抓到的——自动化全绿，可一次真的 `add --lan` 就失败了；第 68 项是修完第 66 项之后看 `-v` 的诊断输出时看到的。
+
+| # | 验证项 | 结论 | 对实现的影响 |
+|---|---|---|---|
+| 57 | MCP 服务器里设备换了地址 | `tailpaw mcp` 为了不让调用等探测，连接时从不探测局域网，`devices.json` 也只在启动时读一次。设备换了地址之后连接池里的旧连接断了，下一次工具调用只往旧地址连，一直报 `unreachable`，直到有人用命令行 ping 一次让注册表更新、再重启 MCP 服务器。计划 4.8 写的是「拨号失败、上次成功超过 10 分钟或显式 `discover` 时重新探测」，MCP 这条路漏了 | MCP 的连接和命令行走同一套：连得上时一次探测都不用等（过期的注册表只在后台探测），连不上且设备沉默时才探测后重试，`--no-discover` 对它同样有效。实测里让同一台设备（保留身份和端口）改到另一个地址上应答，下一次调用 2.1 秒后成功，之后的调用走连接池（`mcp/moved_test.go`） |
+| 58 | 服务模式下 agent 不向服务管理器报到 | `agent run` 被服务管理器启动后，跑的完全是前台那一套代码，从不调用 `StartServiceCtrlDispatcher`。服务管理器等半分钟等不到报到，就把这次启动判为失败：服务列表里显示已停止而进程还在跑，`sc stop` 停不了它；`tailpaw agent install --mode service` 自己等着「服务报告在运行」，等 35 秒后报错 | 新增 `internal/winsvc`：被服务管理器启动的 `agent run` 向它报到（启动中；agent 的监听都起来之后才说运行中，接受停止和关机），停止请求变成 agent 上下文的结束，先报「停止进行中」，agent 自己结束时把结果报给服务管理器。处理器的状态机对着两根管道测，12 个用例（`service_windows_test.go`）；在不是服务的进程里调用 `Run` 立刻以 1063 被拒。真正向服务管理器报到的那一步要管理员权限，留了 `TestManualRealService`，还没有人跑过，见「待实机验证」 |
+| 59 | 服务模式的数据目录 | 服务跑在它自己的账户下，而服务的命令行里不带 `--data-dir`，agent 的默认数据目录是从这个账户的 `HOME` / `APPDATA` 推出来的。Windows 上落进 SYSTEM 的配置目录，管理员很难说出这个路径，没法给它配对；Linux 上系统服务的环境里没有 `HOME`，agent 连默认目录都找不到，起不来。计划第 5 节写了服务模式用 `%ProgramData%\tailpaw\`，没有做。另外 `ProgramData` 默认让所有用户可读，agent 写文件的 0600 在 Windows 上只是只读属性，设备的密钥会变成人人可读 | 服务的命令行总是带 `--data-dir`：Windows 上 `C:\ProgramData\tailpaw\agent`，Linux 上 `/var/lib/tailpaw`（单元里 `StateDirectory=tailpaw`、`StateDirectoryMode=0700`，systemd 按服务账户建好目录）。Windows 上安装时如果这个目录是新建的，访问控制列表设成只有 SYSTEM 和 Administrators、不从上级继承；已经存在的目录不动。安装完的提示写明数据在哪、怎么给它配对；`doctor` 从没有权限的账户问服务时说清楚怎么办（去哪里读 agent 的报告：Windows 是数据目录里的 `agent.log`，Linux 是日志）；`agent start` 发现已注册的服务时指向服务管理器。Windows 的服务没有终端，报告写进数据目录下的 `agent.log`，起不来的原因也在那里。实测：在临时目录上建出来的目录只有两条授权（`S-1-5-18`、`S-1-5-32-544`），受保护、不继承，写进去的文件继承这一份，原有的目录原样不动（`native_servicedir_windows_test.go`，要管理员权限）。systemd 的单元在这台机器上跑不了 |
+| 60 | 发现的组播只有设备一端有开关 | 计划 4.7 写组播默认关、`--multicast` 开启。agent 这端做了，探测器这端也有，可是本地工具没有任何地方能把它打开：从来没有一个探针发到组播组过，设备上的 `--multicast` 等于没用 | 全局旗标 `tailpaw --multicast`，`discover`、连接时的探测、MCP 的 `discover_devices` 都认（`client/prober_test.go`）。组播本身只在回环上自动化测过（`TestProberMulticastLoopback`，两个系统都通过）；这台机器上一次组播应答也没有观察到（见下面的复验表），所以它在真实链路上还没有验证到，列在「待实机验证」里 |
+| 61 | `device.info` 不说转发只能到回环 | 计划 4.10：只绑在局域网地址上的开发服务器转发不到，`device.info` 要说明。协议里没有这个字段 | `device.info` 多了 `forwarding{loopback_only,note}`，`tailpaw info` 多一行 |
+| 62 | 子进程进不了 Job 时没人知道 | 计划 4.5：赋 Job 失败时降级为只杀直接子进程并写审计。降级做了，审计那一半没有：这个事实只到 `winproc` 为止，上层没有人问过。结束这样的任务会留下它启动的进程，没有任何记录 | 任务启动时如果进程不在 Job 里，注册表通知 agent，agent 写一条 `task` 审计事件和一行日志（`tasks.Registry.Degraded`，`TestDegradedTreeIsToldOf`）。这种情况在测试里造不出来，测试换掉的是判断函数本身 |
+| 63 | 两台设备同名 | 设备靠身份区分（节点密钥、主机密钥），冒名的顶替不了；但本地注册表和命令行都按名字来，一个名字只能记一台。给第二台同名设备配对会顶掉第一台的条目，没有任何提示。`add --lan` 遇到两台同名设备按名字选不出，只能用 `--device <id>`，而 `id` 只有 `--json` 里才看得到 | 先如实写进使用指南的已知限制：给每台设备用 `--name` 起一个局域网里唯一的名字。要不要在顶掉同名设备时报错、要不要支持本地别名，没有定 |
+| 64 | 服务把「正在运行」报得太早 | 第 58 项的第一版修法里，进程一被服务管理器拉起来就报运行中，agent 才开始建监听。端口被占着（比如登录自启的 agent 正在跑）时服务在一秒内死掉，而 `agent install` 恰好在那一瞬间看到「运行中」，把安装报成成功。停止时也不说「停止进行中」，在等 agent 结束的那段时间里服务看起来还在运行、不理会停止。这一条和下面一条都是复验这一轮改动时又读了一遍代码与文档抓到的，没有一次是真的在服务管理器上跑出来的 | agent 等监听都起来才说运行中（`agent.Config.Serving`），死在第一个监听上的服务报成启动失败；启动过程中也接受停止；停止先报「停止进行中」，期间被问就照实回答。`agent install` 等的是「运行中」，并且只在一连两次看到「已停止」之后才把服务当真停了——`QueryServiceStatus` 报的是服务最后一次告诉管理器的状态，刚启动时新进程可能还没开口（`TestStartingTheServiceWaitsForWhatIsTrue`）。服务的 `agent.log` 里写下起不来的原因，服务管理器只记一个退出码 |
+| 65 | 这一轮自己的回归 | 第 59 项的修法在 Linux 上跑全量时挂了五个测试：按目标系统算出来的 Windows 路径用了主机的分隔符（`C:\ProgramData/tailpaw/agent`）——函数收的是 `goos`，拼接却用了 `filepath.Join`。同一个函数的提示文案和 `doctor` 还让 Linux 上的人去读 `agent.log`，而 Linux 上没有任何东西写这个文件（agent 写标准错误，systemd 收进日志） | 路径按目标系统拼（`pathFor`）；Linux 上的提示改指日志（`sudo journalctl -u tailpaw`），两个平台各有一条测试钉住「去哪里读 agent 的报告」 |
+| 66 | 探针只发一次，丢了就是这一轮找不到 | 一个探测就是一个 UDP 数据报。探测器发一轮探针、收集 1.5 秒，可探针只发一次。用发布件在两套系统之间做验收时抓到四次，都是 WSL 里的客户端隔了几分钟没探测之后的第一轮：两次是 `tailpaw add --lan` 报 unreachable（提示还是「设备开着吗？」），两次是 `discover` 一无所获；紧接着再试一次就好。一个没有记住任何地址的客户端探测 60 轮，59 轮找得到，漏的正是第一轮。设备那边没有丢任何应答（`--verbose` 的日志里应答限速一行都没有），丢的是路上那一个数据报。为什么偏偏是闲置之后的第一轮，没有查出来 | 收集到一半（750 毫秒）时，没人应答的探针再发一次，应答过的、从这里根本发不出去的都不再发：网络不丢包时探针数和以前一样，往返时间仍从第一个探针算起。修完之后同一条路径上新客户端 40 轮、已配对的客户端 100 轮全部找得到；闲置之后的第一轮这一次第一次就问到了。只有第二次真的问到了才记一行日志（`discover/prober.go`，`TestProberAsksAgainWhatWasNotAnswered`、`TestProberAsksTwiceAtMost`、`TestProberAsksAgainOnlyTheSilent`）；数字见下面的复验表 |
+| 67 | 名字被别的钥匙占着 | 设备给每把钥匙一个名字，名字被占着时新钥匙登记成「名字-2」，登记结果里也写了。可 `add --lan` 登记之后核对的是请求的那个名字：登记成功、钥匙也好用，配对却以 auth_failed 收场（「设备收下了登记却不认这把钥匙」）。验收时把 WSL 客户端的数据目录清掉、重新配对，撞上的就是它；一台电脑的钥匙丢了重新开始、两台机器共用一个主机名，都会走到这里 | 核对设备在登记结果里给出的名字；`add --lan` 之后问一次 `device.info`，起了别的名字时说一句（`--json` 里是 `paired_as`）。第二个客户端用同一个名字配对成功，两边各自是 `laptop` 与 `laptop-2`（`client/e2e_test.go` 的 `TestPairOverLANWithATakenName`，`cli/cli_pair_test.go`） |
+| 68 | 一台多网卡的客户端，一轮探针就超过设备应答限速的突发量 | 设备的应答限速是对所有探测者合在一起的：突发 10 条、每秒 25 条。Windows 主机上同时有 WLAN、Mihomo、Tailscale、Hyper-V、WSL 几块网卡时，一个客户端一轮里发得出去的探针就有十来个，agent（`--verbose`）的日志里接着就是「over the reply rate」，连回环上的那一个都时常被丢掉。第 66 项的第二次询问正好把它们补了回来（日志里「再问一次才应答」）。同一个诊断里还有二十几行「network unreachable」：绑在某个地址上的套接字发不到这台机器别的连接上的地址，每个这样的探针一行，问第二次时还照样再发一遍 | 限速没有动：按来源限速，还是把突发量调大，没有定。发不出去的探针记在每个套接字上，只汇总成一行，也不再问第二次（`TestTransmitSaysOnceWhatCouldNotBeSent`、`TestSilentIsWhatWasSentAndNotAnswered`） |
+
+对照计划还查出一处没有做的，没有动：计划的安全模型写了直连 SSH「默认只接受私网来源」，实现不按来源地址限制。带公网地址的局域网和用 IPv6 全局地址的局域网都不少见，一刀切会把它们挡在门外；写在了 `security.md` 里，要不要加一个可选的来源限制留给你定。
+
 ## 待实机验证
 
 需要另一台物理机器、管理员权限或人工操作，尚未做：
 
+- **服务模式在真机器上的验收**（第 58、59 项，要管理员 / root）。两步，第二步依赖第一步：
+  1. agent 向服务管理器报到的那一步。它会注册、启动两次、停止并删除一个临时服务，别的什么都不碰：
+     ```powershell
+     # 管理员 PowerShell，仓库根目录
+     $env:TAILPAW_TEST_SERVICE=1
+     go test ./internal/winsvc/ -run TestManualRealService -v
+     ```
+     这个测试写好之后还没有人跑过。
+  2. `tailpaw agent install --mode service`，Windows 和 Linux 各一次：服务是否报告「正在运行」，停掉之后能否重新起来，数据目录的权限，`tailpaw agent pair --data-dir …` 能否配对，Windows 的 `agent.log` 里有什么、Linux 的 `journalctl -u tailpaw` 里有什么。Linux 的系统单元（`StateDirectory=`、没有 `HOME` 的环境）同样只对着字符串测过。下面是照着走的步骤，每一步都应当如实报告；`uninstall` 之前先用 `--dry-run` 看一眼要删什么。
+
+     Windows（管理员 PowerShell，在放 `tailpaw.exe` 的目录里；网络被归为「公用」时防火墙规则要带 `--firewall-profile any`）：
+
+     ```powershell
+     .\tailpaw.exe agent install --mode service --firewall-profile any --dry-run
+     .\tailpaw.exe agent install --mode service --firewall-profile any
+     Get-Service Tailpaw                                   # Status 应为 Running
+     Get-Content C:\ProgramData\tailpaw\agent\agent.log
+     .\tailpaw.exe agent status --data-dir C:\ProgramData\tailpaw\agent
+     .\tailpaw.exe agent doctor --mode service
+     .\tailpaw.exe agent pair --data-dir C:\ProgramData\tailpaw\agent   # 另一台机器上 tailpaw add --stdin，再 tailpaw exec
+     Stop-Service Tailpaw; Start-Service Tailpaw; Get-Service Tailpaw
+     .\tailpaw.exe agent uninstall --data-dir C:\ProgramData\tailpaw\agent --dry-run
+     ```
+
+     Linux（Ubuntu 20.04 以上，root 或 `sudo`）：
+
+     ```console
+     $ sudo ./tailpaw agent install --mode service --dry-run
+     $ sudo ./tailpaw agent install --mode service
+     $ systemctl status tailpaw --no-pager
+     $ sudo journalctl -u tailpaw -n 50 --no-pager
+     $ sudo ./tailpaw agent status --data-dir /var/lib/tailpaw
+     $ sudo ./tailpaw agent pair --data-dir /var/lib/tailpaw
+     $ sudo systemctl stop tailpaw; sudo systemctl start tailpaw
+     $ sudo ./tailpaw agent uninstall --data-dir /var/lib/tailpaw --dry-run
+     ```
 - **`tailpaw agent install` 的真实验收**（自启项、防火墙在专用与公用配置文件下各一次）。自动化覆盖到：确切的 netsh 命令、`--dry-run`、`doctor` 的全部判断；真实安装留给用户自己运行。
 - **两台物理机器、断外网的同网段**：`discover` → `add --lan` → `exec`。Windows 主机与 WSL2 之间已经跑通（第 34 项），但那是 NAT 网络：真实的广播、对方机器上的防火墙，只有两台物理机器才能验到。
 - **跨网络经公网中继**两机互连；`TAILPAW_TEST_PUBLIC_DERP=1` 的单机测试和新设备的公网就绪除外。
+- **组播发现**（第 60 项）：两台物理机器上，设备带 `--multicast` 启动，另一台 `tailpaw --multicast discover --json`，看 `answers` 里有没有 `via: "multicast"`。开关两头都接上了，回环上的自动化测试在两个系统上都通过；这台机器上没有观察到一次组播应答（Windows 客户端探自己这台设备、WSL 探主机），原因没有查。
 - **Linux systemd 用户单元**（需要真实主机会话，WSL 里没有 systemd）。
 - **Windows 10**：`conhost --headless`、ConPTY 与挂起创建的组合。
 - **带界面的程序**在登录自启的会话里能否调试。
 
 ## 竞态检测（`go test -race`）
 
-- Windows 上能带 `-race` 的是 `agent`、`agentinstall`、`audit`、`clients`、`discover`、`pairing`、`protocol`、`qr`、`registry`、`sftpwire`、`shellrun`、`sshserver`、`tasks`、`winproc` 十四个包，连跑多轮通过（`shellrun` 的竞态构建有两次在 `go test` 的临时目录里还没打开就不见了，多半是杀毒软件；用 `go test -race -c` 构建到别处再直接运行，是通过的）。`tunnel`、`cli`、`client`、`mcp` 四个只能在 Linux 上做：竞态检测构建出的程序没有 Windows 清单，上游的 `wingoes` 库一发 HTTP 请求（包括对本地中继的延迟探测）就 panic——不只是隧道包，凡是会建隧道的包都是这样。这四个包在 Linux 上带 `-race` 通过（Linux 的工具链用 `go mod download golang.org/toolchain@…linux-amd64` 取进模块缓存后在 WSL 里直接运行）。
+- Windows 上能带 `-race` 的是 `agent`、`agentinstall`、`audit`、`clients`、`discover`、`pairing`、`protocol`、`qr`、`registry`、`sftpwire`、`shellrun`、`sshserver`、`tasks`、`winproc`、`winsvc` 十五个包，连跑多轮通过（`shellrun` 的竞态构建有两次在 `go test` 的临时目录里还没打开就不见了，多半是杀毒软件；用 `go test -race -c` 构建到别处再直接运行，是通过的）。`tunnel`、`cli`、`client`、`mcp` 四个只能在 Linux 上做：竞态检测构建出的程序没有 Windows 清单，上游的 `wingoes` 库一发 HTTP 请求（包括对本地中继的延迟探测）就 panic——不只是隧道包，凡是会建隧道的包都是这样。这四个包在 Linux 上带 `-race` 通过（Linux 的工具链用 `go mod download golang.org/toolchain@…linux-amd64` 取进模块缓存后在 WSL 里直接运行）。
 - 竞态检测抓到并已修复的真实缺陷：
   - `winproc`：`Close` 与并发的 `Resize`/`Kill` 争用进程与终端句柄。句柄现在由一把锁保护，`Close` 先把句柄取走再关闭，并发调用看到的是“已关闭”而不是一个可能已被系统复用的句柄。
   - `internal/agent` 控制通道：校验令牌时用了一个随后被丢弃的缓冲读取器。令牌行与第一条请求若恰好一起到达，请求会落进那个缓冲区，服务端于是永远等不到，客户端等到超时。现在协议复用同一个缓冲读取器。

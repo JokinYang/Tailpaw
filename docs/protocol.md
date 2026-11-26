@@ -37,7 +37,7 @@ Tailpaw 有四种线格式，都版本化、都两端共用（`internal/protocol
 | 方法 | 参数 | 结果 |
 |---|---|---|---|
 | `ping` | — | `{server_time, version, protocol}` |
-| `device.info` | — | `{name, id, host_key, os, arch, version, user, home, hostname, shells{default,available}, code_page{oem,ansi}, lan{ips,ssh_port,derp_port,stun_port,lan_mode}, tunnel{wan_addr,lan_addr,wan_ready,lan_ready,derp_cert,wan_error}, paired_as, limits{…}}` |
+| `device.info` | — | `{name, id, host_key, os, arch, version, user, home, hostname, shells{default,available}, code_page{oem,ansi}, lan{ips,ssh_port,derp_port,stun_port,lan_mode}, tunnel{wan_addr,lan_addr,wan_ready,lan_ready,derp_cert,wan_error}, forwarding{loopback_only,note}, paired_as, limits{…}}` |
 | `device.enroll` | `{name, public_key}` | `{name, host_key, tunnel{…}}`。**只对受限会话开放**，别处返回 `forbidden` |
 
 **仅已登记公钥的会话**：
@@ -89,7 +89,7 @@ UDP 47474。头部 20 字节：魔数 `TAILPAW`（7）+ 类型（1）+ 版本 `1
 
 应答的 JSON：`{id, name, os, arch, ver, ssh, derp?, stun?, derp_cert?, hk, pair, known, lan_mode}`——`id` 是设备的 tailcat 节点公钥文本，`hk` 是主机密钥指纹，`pair` 说窗口开着，`known` 说请求方的钥匙已登记，`lan_mode` 是 `both | direct | tunnel | off`。**应答里没有任何凭据**，也不证明什么：它只是线索，设备仍要用主机密钥证明自己。
 
-客户端每个 IPv4 地址绑一个 socket，收集 1.5 秒，按 `id` 去重。组播（`239.255.47.47`）默认关闭。设备侧 `discovery.mode`：`open`（默认，全答）/ `hidden`（只答单播）/ `off`。应答限速每秒 25 条。
+客户端每个 IPv4 地址绑一个 socket，发一轮探针，收集 1.5 秒，一台设备一条。一个探针就是一个 UDP 数据报，会丢：收集到一半还没人应答的探针再发一次（nonce 不变，设备照样回显），应答过的和从这个套接字根本发不出去的都不再发。组播（`239.255.47.47`）默认关闭。设备侧 `discovery.mode`：`open`（默认，全答）/ `hidden`（只答单播）/ `off`。应答限速每秒 25 条。
 
 ## 4. 配对串
 
