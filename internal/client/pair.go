@@ -380,7 +380,11 @@ func (c *Client) PairLAN(ctx context.Context, found Discovered, code, name strin
 	if err != nil {
 		return d, err
 	}
-	if info.PairedAs != name {
+	// By the name the device said it gave the key, and not the one asked
+	// for: that is the same unless another client has it, as this tool's
+	// own old entry does once it has lost its key and starts over. The key
+	// is recognized all the same, under the other name.
+	if info.PairedAs != enrolled.Name {
 		return d, fail(ErrAuthFailed, "the device took the enrollment but does not recognize the key")
 	}
 	return s.Device(), nil

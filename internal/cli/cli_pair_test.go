@@ -88,3 +88,45 @@ func TestPairOverLANWithSeveralAddresses(t *testing.T) {
 		t.Errorf("add --lan, asked for the code, names the device twice: %q", r.out)
 	}
 }
+
+// TestAddLANWithATakenName: `tailpaw add --lan --name laptop` from a second
+// computer, on a device that has a client called laptop already. A device
+// gives a name to one key, so this one is enrolled as laptop-2: the pairing
+// goes through all the same, and the person is told what the device calls
+// this computer, since that is how the device lists it. (Before, the pairing
+// ended as auth_failed after a successful enrollment.)
+func TestAddLANWithATakenName(t *testing.T) {
+	device := lanDevice(t)
+	var opened struct {
+		Code string `json:"code"`
+	}
+	var paired reach
+
+	first := newHarness(t, device)
+	first.json("agent", "pair", "--yes", "--data-dir", device.DataDir).into(t, &opened)
+	first.json("add", "--lan", "--device", "bench-01", "--code", opened.Code, "--name", "laptop").into(t, &paired)
+	if !paired.Reachable || paired.PairedAs != "laptop" {
+		t.Fatalf("the first pairing = %+v", paired)
+	}
+	if r := first.run("add", "--lan", "--device", "bench-01", "--code", "000000", "--name", "laptop"); r.exit == 0 || strings.Contains(r.out, "calls this computer") {
+		t.Errorf("nothing is said of a name for the one asked for: exit %d, stdout %q", r.exit, r.out)
+	}
+
+	// Another computer: another key, and the same name.
+	second := newHarness(t, device)
+	second.json("agent", "pair", "--yes", "--data-dir", device.DataDir).into(t, &opened)
+	paired = reach{}
+	second.json("add", "--lan", "--device", "bench-01", "--code", opened.Code, "--name", "laptop").into(t, &paired)
+	if !paired.Reachable || paired.Route != "lan-direct" || paired.PairedAs != "laptop-2" {
+		t.Fatalf("pairing with the name taken = %+v", paired)
+	}
+
+	// For a person, the same, said.
+	third := newHarness(t, device)
+	third.json("agent", "pair", "--yes", "--data-dir", device.DataDir).into(t, &opened)
+	r := third.run("add", "--lan", "--device", "bench-01", "--code", opened.Code, "--name", "laptop")
+	if r.exit != 0 || !strings.Contains(r.out, `Paired "bench-01". It answers over lan-direct`) ||
+		!strings.Contains(r.out, `The device calls this computer "laptop-3", since it already has a client called "laptop".`) {
+		t.Errorf("add --lan with the name taken, for a person: exit %d, stdout %q, stderr %q", r.exit, r.out, r.errOut)
+	}
+}

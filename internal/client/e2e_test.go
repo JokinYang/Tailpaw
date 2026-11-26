@@ -510,3 +510,46 @@ func TestPool(t *testing.T) {
 		t.Errorf("a closed pool: %v", err)
 	}
 }
+
+// TestPairOverLANWithATakenName: a device gives a name to one client. A
+// tool asking for a name that another key has there, as one does that lost
+// its key and starts over, or two machines that share a host name, is
+// enrolled under "name-2": the device says so in the enrollment, its key is
+// recognized all the same, and the first client keeps its name. (Before,
+// the pairing ended as auth_failed after the enrollment had succeeded: what
+// the device called the key was compared with the name asked for.)
+func TestPairOverLANWithATakenName(t *testing.T) {
+	ctx, _ := within(t, 60*time.Second)
+	device := everyDevice(t)
+	first := testutil.NewClient(t, device)
+	code, _ := device.OpenPairing(true)
+	if _, err := first.PairLAN(ctx, testutil.Find(t, first, device), code, "laptop"); err != nil {
+		t.Fatalf("the first pairing: %v", err)
+	}
+
+	// The first tool's key is lost, and it starts over: another key, and
+	// the same name.
+	second := testutil.NewClient(t, device)
+	code, _ = device.OpenPairing(true)
+	d, err := second.PairLAN(ctx, testutil.Find(t, second, device), code, "laptop")
+	if err != nil {
+		t.Fatalf("pairing with the name taken: %v", err)
+	}
+	if d.Name != "bench-01" || d.HostKey != device.HostKey() {
+		t.Errorf("paired device = %+v", d)
+	}
+	for _, tc := range []struct {
+		who  *client.Client
+		name string
+	}{{first, "laptop"}, {second, "laptop-2"}} {
+		s, err := tc.who.Connect(ctx, "bench-01", client.ConnectOptions{})
+		if err != nil {
+			t.Fatalf("%s connecting: %v", tc.name, err)
+		}
+		info, err := s.Info(ctx)
+		s.Close() //nolint:errcheck // done with it
+		if err != nil || info.PairedAs != tc.name {
+			t.Errorf("paired as %q (%v), want %q", info.PairedAs, err, tc.name)
+		}
+	}
+}

@@ -200,11 +200,20 @@ func newAddCmd(st *state) *cobra.Command {
 				}))
 			}
 			reach := st.reachable(cmd, c, d.Name)
+			// A device gives a name to one client. Asking for one another
+			// key has, as this tool does when it lost its key and starts
+			// over, it is enrolled under "name-2": said, since the device
+			// lists it so.
+			called := ""
+			if lan && reach.PairedAs != "" && reach.PairedAs != askedName(c, name) {
+				called = fmt.Sprintf("The device calls this computer %q, since it already has a client called %q.\n", reach.PairedAs, askedName(c, name))
+			}
 			return failCmd(st, st.emit(reach, func(w io.Writer) {
 				fmt.Fprintf(w, "Paired %q. ", d.Name)
 				switch {
 				case reach.Reachable:
 					fmt.Fprintf(w, "It answers over %s: try `tailpaw info %s`.\n", reach.Route, d.Name)
+					fmt.Fprint(w, called)
 				case reach.ReachError != "":
 					fmt.Fprintf(w, "It does not answer yet: %s.\n", reach.ReachError)
 					if reach.ReachHint != "" {
@@ -239,6 +248,18 @@ type reach struct {
 	// it to its operator when asked to pair, who is to let the key in only
 	// if it is the one the person at the other computer sees.
 	LocalKey string `json:"local_key"`
+	// PairedAs is what the device calls this computer: the name asked for,
+	// unless the device has given it to another key already.
+	PairedAs string `json:"paired_as,omitempty"`
+}
+
+// askedName is what the device was asked to call this tool by `add --lan`:
+// the --name given, or this computer's name.
+func askedName(c *client.Client, name string) string {
+	if name != "" {
+		return name
+	}
+	return c.Name()
 }
 
 // reachable tries to reach a device once, briefly: long enough to say how
@@ -255,8 +276,11 @@ func (st *state) reachable(cmd *cobra.Command, c *client.Client, name string) re
 		}
 		return r
 	}
+	defer s.Close() //nolint:errcheck // done with it
 	r.Reachable, r.Route = true, string(s.Path())
-	s.Close()
+	if info, err := s.Info(ctx); err == nil {
+		r.PairedAs = info.PairedAs
+	}
 	return r
 }
 
