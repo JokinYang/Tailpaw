@@ -163,6 +163,11 @@ type Config struct {
 	// it, and only an agent started with --multicast answers it. It is
 	// for a network where broadcast does not get through.
 	DiscoverMulticast bool
+	// DiscoverInterfaces lists the network interfaces a discovery probes
+	// from; nil means all of them. A test names the loopback alone
+	// (discover.LoopbackOnly): probing from a real interface broadcasts on
+	// that network, and on Windows brings up the firewall's prompt.
+	DiscoverInterfaces func() ([]net.Interface, error)
 	// Probe replaces the LAN discovery, for tests that must stay off the
 	// network. Nil uses discover.Prober.
 	Probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -79,6 +80,10 @@ type Options struct {
 	// Probe looks for devices on the LAN in place of the prober. Tests
 	// use it to have a device answer as it would from several addresses.
 	Probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)
+	// DiscoverInterfaces lists the network interfaces a discovery probes
+	// from; nil means all of them. Tests name the loopback alone, for the
+	// reasons client.Config gives.
+	DiscoverInterfaces func() ([]net.Interface, error)
 	// ServiceRegistered reports whether the agent is installed as a system
 	// service on this machine. `tailpaw agent start` asks, since a service
 	// is started through its manager and not as one more process. Nil asks
@@ -394,7 +399,8 @@ func usageErr(format string, args ...any) error {
 func (st *state) openClient(discoverTimeout time.Duration) (*client.Client, error) {
 	return client.Open(client.Config{
 		DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout, DiscoverPort: st.opts.DiscoverPort, DiscoverMulticast: st.multicast,
-		Probe: st.opts.Probe, Logf: st.logf, Debugf: st.debugf,
+		DiscoverInterfaces: st.opts.DiscoverInterfaces,
+		Probe:              st.opts.Probe, Logf: st.logf, Debugf: st.debugf,
 	})
 }
 

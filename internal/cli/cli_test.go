@@ -83,6 +83,9 @@ func (h *harness) options(stdin io.Reader, stdout, stderr io.Writer) Options {
 		AgentDir:     func() string { return h.agentDir },
 		ClientDir:    func() string { return h.clientDir },
 		DiscoverPort: h.discoverPort, Probe: h.probe,
+		// And nothing probes from a real interface: a broadcast on that
+		// network, and on Windows a firewall prompt for whoever runs it.
+		DiscoverInterfaces: discover.LoopbackOnly,
 		// Nothing here can answer a question, unless the test says so.
 		Terminal: func() bool { return h.terminal },
 		// And nothing is asked whether this machine has the service.

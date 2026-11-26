@@ -25,6 +25,7 @@ import (
 	"tailpaw/internal/agent"
 	"tailpaw/internal/client"
 	"tailpaw/internal/clients"
+	"tailpaw/internal/discover"
 	"tailpaw/internal/pairing"
 	"tailpaw/internal/protocol"
 	"tailpaw/internal/tunnel"
@@ -336,7 +337,11 @@ func (d *Device) Clients() []clients.Client {
 // looks for devices where the given ones answer probes.
 func NewClient(t *testing.T, devices ...*Device) *client.Client {
 	t.Helper()
-	cfg := client.Config{DataDir: t.TempDir()}
+	// Only the loopback is probed: the devices of tests answer there, and
+	// a probe from one of the machine's real interfaces is a broadcast on
+	// that network, and on Windows a firewall prompt for whoever runs the
+	// test.
+	cfg := client.Config{DataDir: t.TempDir(), DiscoverInterfaces: discover.LoopbackOnly}
 	for _, d := range devices {
 		if p := d.DiscoverPort(); p != 0 {
 			cfg.DiscoverPort = p

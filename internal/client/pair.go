@@ -67,7 +67,7 @@ func (c *Client) discover(ctx context.Context, hints []string) ([]discover.Resul
 // newProber is the prober a discovery runs with. A variable, so that a
 // test can see what a discovery was asked for.
 var newProber = func(c *Client, hints []string) *discover.Prober {
-	return &discover.Prober{Port: c.cfg.DiscoverPort, Timeout: c.cfg.DiscoverTimeout, Hints: hints, Multicast: c.cfg.DiscoverMulticast, Logf: c.logf}
+	return &discover.Prober{Port: c.cfg.DiscoverPort, Timeout: c.cfg.DiscoverTimeout, Hints: hints, Multicast: c.cfg.DiscoverMulticast, Interfaces: c.cfg.DiscoverInterfaces, Logf: c.logf}
 }
 
 // Discover looks for devices on the LAN and tells which of them are

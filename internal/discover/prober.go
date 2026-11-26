@@ -301,6 +301,27 @@ func lessAddrPort(a, b netip.AddrPort) bool {
 	return a.Port() < b.Port()
 }
 
+// LoopbackOnly lists this machine's loopback interfaces and nothing else:
+// the Interfaces of a Prober that is to leave the real ones alone, as the
+// prober of a test is. A probe from a real interface is a broadcast on that
+// network, and on Windows a socket bound to one of its addresses brings up
+// the firewall's prompt for whoever runs the test (and a rule left behind
+// for whoever answers it). The loopback socket is opened either way; what
+// this changes is that no other is.
+func LoopbackOnly() ([]net.Interface, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var lo []net.Interface
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagLoopback != 0 {
+			lo = append(lo, ifi)
+		}
+	}
+	return lo, nil
+}
+
 // openSockets binds a socket to every IPv4 address of every interface that is
 // up, and to loopback. An address that cannot be bound is logged and skipped:
 // virtual adapters of VPNs refuse often enough. Without loopback there is

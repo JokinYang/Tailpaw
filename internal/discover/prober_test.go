@@ -841,3 +841,21 @@ func TestTransmitSaysOnceWhatCouldNotBeSent(t *testing.T) {
 		t.Errorf("%v would be asked again, want nothing: none of them could be sent", silent)
 	}
 }
+
+// TestLoopbackOnly: what the prober of a test lists, the loopback and
+// nothing else, so that no probe goes out of one of the machine's real
+// interfaces.
+func TestLoopbackOnly(t *testing.T) {
+	ifs, err := LoopbackOnly()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ifs) == 0 {
+		t.Skip("no loopback interface")
+	}
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagLoopback == 0 {
+			t.Errorf("%s is listed, and is not the loopback", ifi.Name)
+		}
+	}
+}

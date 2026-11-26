@@ -47,7 +47,7 @@ func TestFindsTheDeviceAfterItsAddressChanged(t *testing.T) {
 			if moved {
 				return []discover.Result{{Device: heard.Device, Source: elsewhere, Via: discover.ViaUnicast, RTT: time.Millisecond}}, nil
 			}
-			return (&discover.Prober{Port: discoverPort}).Probe(ctx, keyFP)
+			return (&discover.Prober{Port: discoverPort, Interfaces: discover.LoopbackOnly}).Probe(ctx, keyFP)
 		}
 	})
 	if err != nil {

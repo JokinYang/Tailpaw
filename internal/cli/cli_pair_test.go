@@ -22,7 +22,7 @@ func TestPairOverLANWithSeveralAddresses(t *testing.T) {
 	// address nothing answers on and faster: the shape of what a device
 	// with several network connections gives.
 	h.probe = func(ctx context.Context, fp [32]byte, hints []string) ([]discover.Result, error) {
-		p := &discover.Prober{Port: h.discoverPort, Timeout: 2 * time.Second, Hints: hints}
+		p := &discover.Prober{Port: h.discoverPort, Timeout: 2 * time.Second, Hints: hints, Interfaces: discover.LoopbackOnly}
 		found, err := p.Probe(ctx, fp)
 		if err != nil {
 			return nil, err
