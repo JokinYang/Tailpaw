@@ -200,6 +200,11 @@ func TestPingAndDeviceInfo(t *testing.T) {
 	if info.Limits.MaxRunning == 0 || info.Limits.DefaultTimeoutS == 0 || info.Limits.MaxInlineBytes != DefaultInlineBytes {
 		t.Errorf("limits = %+v", info.Limits)
 	}
+	// What a forwarded port reaches is said before anyone tries to reach
+	// a development server on the device's LAN address with it.
+	if !info.Forwarding.LoopbackOnly || !strings.Contains(info.Forwarding.Note, "0.0.0.0") {
+		t.Errorf("forwarding = %+v, want the loopback only, and a note on what to do about a server on a LAN address", info.Forwarding)
+	}
 	if runtime.GOOS == "windows" && info.CodePage.OEM == 0 {
 		t.Errorf("code pages = %+v", info.CodePage)
 	}

@@ -465,6 +465,9 @@ func printDeviceInfo(w io.Writer, info protocol.DeviceInfo) {
 	fmt.Fprintf(w, "  user:        %s at %s\n", info.User, info.Home)
 	fmt.Fprintf(w, "  LAN:         %s, ssh port %d\n", describeLANMode(info.LAN.LANMode), info.LAN.SSHPort)
 	fmt.Fprintf(w, "  tunnel:      %s\n", describeTunnel(info.Tunnel))
+	if info.Forwarding.LoopbackOnly {
+		fmt.Fprintf(w, "  forwarding:  this device's own loopback services only\n")
+	}
 	fmt.Fprintf(w, "  limits:      %d tasks at once, default timeout %s, %d KiB of output per stream inline\n",
 		info.Limits.MaxRunning, time.Duration(info.Limits.DefaultTimeoutS*float64(time.Second)).Round(time.Second), info.Limits.MaxInlineBytes>>10)
 }

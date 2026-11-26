@@ -155,10 +155,11 @@ var wireTypes = []struct {
 	{reflect.TypeOf(DeviceInfoRequest{}), nil},
 	{reflect.TypeOf(DeviceInfo{}), []string{
 		"name", "id", "host_key", "os", "arch", "version", "user", "home", "hostname",
-		"shells", "code_page", "lan", "tunnel", "paired_as", "limits",
+		"shells", "code_page", "lan", "tunnel", "forwarding", "paired_as", "limits",
 	}},
 	{reflect.TypeOf(ShellInfo{}), []string{"default", "available"}},
 	{reflect.TypeOf(CodePage{}), []string{"oem", "ansi"}},
+	{reflect.TypeOf(ForwardingInfo{}), []string{"loopback_only", "note"}},
 	{reflect.TypeOf(LANInfo{}), []string{"ips", "ssh_port", "derp_port", "stun_port", "lan_mode"}},
 	{reflect.TypeOf(TunnelInfo{}), []string{"wan_addr", "lan_addr", "wan_ready", "lan_ready", "derp_cert", "wan_error"}},
 	{reflect.TypeOf(TaskLimits{}), []string{

@@ -316,6 +316,11 @@ func (t *Task) Kill() error {
 	return nil
 }
 
+// wholeTree says whether ending the process ends everything it starts. A
+// variable so that a test can have it say no, which no run of the tests
+// can bring about at will.
+var wholeTree = func(p *winproc.Process) bool { return p.WholeTree() }
+
 // launch starts the process and its pumps. It is called with the
 // registry's slot already reserved.
 func (t *Task) launch() error {
@@ -344,6 +349,12 @@ func (t *Task) launch() error {
 		// Asked for while the task was queued: the process reads EOF from
 		// its first read on.
 		proc.Stdin().Close() //nolint:errcheck // a stdin already gone is at its end
+	}
+	// Said as the task starts, while there is time to act on it: a command
+	// that goes on to start something of its own leaves it running after
+	// the task is ended.
+	if !wholeTree(proc) && t.reg.Degraded != nil {
+		t.reg.Degraded(t)
 	}
 
 	if t.timeout > 0 {

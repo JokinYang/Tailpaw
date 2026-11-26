@@ -187,6 +187,12 @@ type Registry struct {
 	closed  bool
 	wg      sync.WaitGroup
 	now     func() time.Time
+
+	// Degraded is told of a task whose process could not be put in the
+	// job that ends a whole tree with it: ending that task reaches the main
+	// process alone, and not what it started. The agent has it put on the
+	// audit trail. It is called once, as the task starts. Nil is not told.
+	Degraded func(*Task)
 }
 
 // NewRegistry creates a registry. Spill files live in dir, which is

@@ -14,6 +14,7 @@ import (
 
 	"tailpaw/internal/shellrun"
 	_ "tailpaw/internal/testenv" // the shells tests start leave the user's own alone
+	"tailpaw/internal/winproc"
 )
 
 // cmdSpec is a Spec that runs a cmd.exe command line on Windows and a POSIX
@@ -473,6 +474,37 @@ func TestRemoveAndClose(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Errorf("closing twice: %v", err)
 	}
+}
+
+// TestDegradedTreeIsToldOf: a process that could not be put in the job
+// cannot be brought about at will, so what is tested is that when it is,
+// the registry says so, once, as the task starts and while there is time
+// to act on it. Before, the fact reached nobody: ending such a task leaves
+// whatever it started, and nothing said so.
+func TestDegradedTreeIsToldOf(t *testing.T) {
+	r := newRegistry(t, t.TempDir(), testLimits())
+	var told []*Task
+	r.Degraded = func(task *Task) { told = append(told, task) }
+	keep := wholeTree
+	defer func() { wholeTree = keep }()
+	for _, inJob := range []bool{true, false} {
+		wholeTree = func(*winproc.Process) bool { return inJob }
+		before := len(told)
+		task := start(t, r, cmdSpec("echo nothing-of-this", "echo nothing-of-this"))
+		finished(t, task)
+		if inJob && len(told) != before || !inJob && (len(told) != before+1 || told[len(told)-1] != task) {
+			t.Errorf("in the job %v: told of %d task(s)", inJob, len(told)-before)
+		}
+	}
+	// And nothing comes of it when nobody is listening.
+	wholeTree = func(*winproc.Process) bool { return false }
+	freshDir := t.TempDir()
+	fresh, err := NewRegistry(freshDir, testLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fresh.Close() }) //nolint:errcheck // before its directory goes, which is also a cleanup
+	finished(t, start(t, fresh, cmdSpec("echo unwatched", "echo unwatched")))
 }
 
 func TestStdin(t *testing.T) {

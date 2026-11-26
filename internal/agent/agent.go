@@ -179,6 +179,14 @@ func New(cfg Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Rare, and then worth a line in two places: a task whose process
+	// could not be put in the job goes on record while it runs, since
+	// ending it later leaves whatever it started.
+	registry.Degraded = func(task *tasks.Task) {
+		logf("agent %s: task %s could not be put in the job: ending it reaches its main process alone", name, task.ID())
+		auditLog.Log(audit.Event{Type: "task", Task: string(task.ID()),
+			Detail: "the process could not be put in the job: ending this task reaches its main process alone, and not what it starts"}) //nolint:errcheck // the logger keeps its first error
+	}
 	identity, err := tunnel.LoadOrCreateIdentity(filepath.Join(cfg.DataDir, tunnel.IdentityFile))
 	if err != nil {
 		return nil, err
@@ -579,6 +587,7 @@ func (a *Agent) deviceInfo(access sshserver.Access) protocol.DeviceInfo {
 		Name: a.name, ID: a.identity.ID(), HostKey: a.HostKeyFingerprint(),
 		OS: runtime.GOOS, Arch: runtime.GOARCH, Version: a.version(),
 		Hostname: hostname(), PairedAs: access.Client, Tunnel: a.tunnelInfo(),
+		Forwarding: protocol.LoopbackForwarding(),
 	}
 	if u, err := user.Current(); err == nil {
 		info.User = u.Username

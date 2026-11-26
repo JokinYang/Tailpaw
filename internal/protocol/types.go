@@ -82,6 +82,8 @@ type DeviceInfo struct {
 	CodePage CodePage   `json:"code_page"`
 	LAN      LANInfo    `json:"lan"`
 	Tunnel   TunnelInfo `json:"tunnel"`
+	// Forwarding says what a forwarded port can reach on the device.
+	Forwarding ForwardingInfo `json:"forwarding"`
 	// PairedAs is the name of the enrolled client this session is
 	// authenticated as. It is empty for a restricted session.
 	PairedAs string     `json:"paired_as"`
@@ -101,6 +103,30 @@ type ShellInfo struct {
 type CodePage struct {
 	OEM  int `json:"oem"`
 	ANSI int `json:"ansi"`
+}
+
+// ForwardingInfo is what a forwarded port reaches on the device. Every
+// agent forwards to its own loopback services only, so there is one answer
+// and the agent reports it with LoopbackForwarding.
+type ForwardingInfo struct {
+	// LoopbackOnly is true: a forward reaches services on the device's
+	// own loopback address, and nothing else.
+	LoopbackOnly bool `json:"loopback_only"`
+	// Note says what that leaves out, for whoever would forward to
+	// something on the device's LAN address.
+	Note string `json:"note"`
+}
+
+// LoopbackForwarding is what every agent answers to device.info's
+// forwarding: a development server that listens on a LAN address of the
+// device, and not on 0.0.0.0, cannot be forwarded to.
+func LoopbackForwarding() ForwardingInfo {
+	return ForwardingInfo{
+		LoopbackOnly: true,
+		Note: "A forwarded port reaches services on the device's own loopback address (127.0.0.1, ::1). " +
+			"One that listens on a LAN address of the device only is out of reach: have it listen on 0.0.0.0, " +
+			"or reach it at the device's LAN address from this LAN.",
+	}
 }
 
 // LANInfo is how the device can be reached on its own network.
