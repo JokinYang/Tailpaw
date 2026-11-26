@@ -640,3 +640,104 @@ func TestProbeAnswerHandedBackFromElsewhere(t *testing.T) {
 		t.Errorf("Source = %v, want %v: where the probe was sent, not where the answer came from", r.Source, want)
 	}
 }
+
+// TestProberAsksAgainWhatWasNotAnswered: a probe is one datagram and one
+// datagram does get lost. Half way through the round what nobody answered
+// is asked once more, so that a device is found on the second asking and in
+// the time the round takes anyway.
+func TestProberAsksAgainWhatWasNotAnswered(t *testing.T) {
+	a := &fakeAgent{dev: testDevice("lost")}
+	a.reply = func(p Probe, n int) [][]byte {
+		if n == 1 {
+			return nil // the first probe never arrived
+		}
+		return [][]byte{mustAnnounce(t, Announce{Nonce: p.Nonce, Device: a.dev})}
+	}
+	port := startFakeAgent(t, a)
+	p := &Prober{Port: port, Timeout: 400 * time.Millisecond, Interfaces: noInterfaces, Logf: testLogf(t, "prober")}
+
+	began := time.Now()
+	results, err := p.Probe(context.Background(), [32]byte{})
+	took := time.Since(began)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	r := oneResult(t, results, "nodekey:lost")
+	if r.Via != ViaUnicast {
+		t.Errorf("found via %q, want %q", r.Via, ViaUnicast)
+	}
+	// Twice, no more, and for the same probe as far as the device can tell.
+	if got := a.probeCount(); got != 2 {
+		t.Errorf("the agent got %d probes, want 2", got)
+	}
+	a.mu.Lock()
+	same := len(a.probes) == 2 && a.probes[0].Nonce == a.probes[1].Nonce
+	a.mu.Unlock()
+	if !same {
+		t.Error("the second asking was not the first probe sent again")
+	}
+	// The answer came to the second asking: it counts as the slow answer it
+	// was, and the round did not run longer for it.
+	if r.RTT < p.Timeout/2 {
+		t.Errorf("RTT = %v, want at least the half of the round after which it was asked again", r.RTT)
+	}
+	if took < p.Timeout/2 || took > p.Timeout+200*time.Millisecond {
+		t.Errorf("the round took %v, want about its %v", took, p.Timeout)
+	}
+}
+
+// TestProberAsksTwiceAtMost: what never answers is asked once more, and
+// then the round is over, in the time it always took.
+func TestProberAsksTwiceAtMost(t *testing.T) {
+	a := &fakeAgent{dev: testDevice("silent")}
+	a.reply = func(Probe, int) [][]byte { return nil }
+	port := startFakeAgent(t, a)
+	p := &Prober{Port: port, Timeout: 300 * time.Millisecond, Interfaces: noInterfaces, Logf: testLogf(t, "prober")}
+
+	began := time.Now()
+	results, err := p.Probe(context.Background(), [32]byte{})
+	took := time.Since(began)
+	if err != nil || len(results) != 0 {
+		t.Fatalf("Probe = %+v, %v, want nothing found", results, err)
+	}
+	if got := a.probeCount(); got != 2 {
+		t.Errorf("the agent got %d probes, want 2: the asking and one more", got)
+	}
+	if took > p.Timeout+200*time.Millisecond {
+		t.Errorf("the round took %v, want about its %v", took, p.Timeout)
+	}
+}
+
+// TestProberAsksAgainOnlyTheSilent: of two addresses remembered, one
+// answers at once and the other only the second time. The first is not
+// asked again.
+func TestProberAsksAgainOnlyTheSilent(t *testing.T) {
+	quick := &fakeAgent{dev: testDevice("quick")}
+	quickPort := startFakeAgent(t, quick)
+	slow := &fakeAgent{dev: testDevice("slow")}
+	slow.reply = func(p Probe, n int) [][]byte {
+		if n == 1 {
+			return nil
+		}
+		return [][]byte{mustAnnounce(t, Announce{Nonce: p.Nonce, Device: slow.dev})}
+	}
+	slowPort := startFakeAgent(t, slow)
+	// A port nothing answers on, so that an agent running on this machine
+	// is not found by the loopback probe every round sends.
+	p := &Prober{
+		Port: unusedPort(t), Timeout: 400 * time.Millisecond, Interfaces: noInterfaces, Logf: testLogf(t, "prober"),
+		Hints: []string{fmt.Sprintf("127.0.0.1:%d", quickPort), fmt.Sprintf("127.0.0.1:%d", slowPort)},
+	}
+	results, err := p.Probe(context.Background(), [32]byte{})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	oneResult(t, results, "nodekey:quick")
+	oneResult(t, results, "nodekey:slow")
+	if got := quick.probeCount(); got != 1 {
+		t.Errorf("the agent that answered was asked %d times, want once", got)
+	}
+	if got := slow.probeCount(); got != 2 {
+		t.Errorf("the agent that did not answer was asked %d times, want twice", got)
+	}
+}

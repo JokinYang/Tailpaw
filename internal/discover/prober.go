@@ -67,12 +67,15 @@ type Result struct {
 	// it is that of the first announce.
 	Via string `json:"via,omitempty"`
 	// RTT is the fastest round trip of the probes that reached it, in
-	// nanoseconds.
+	// nanoseconds: from the first probe, so that one that reached the
+	// device only when asked again counts as the slow answer it was.
 	RTT time.Duration `json:"rtt_ns"`
 }
 
 // Probe sends the probes and collects announces for Timeout. Only announces
-// that echo a nonce of one of this call's probes count. The results are
+// that echo a nonce of one of this call's probes count. Half way through
+// that time, what nobody has answered is asked once more: a probe is one
+// datagram, and one datagram does get lost (see askAgain). The results are
 // sorted by device and address. When ctx ends first, Probe returns ctx.Err().
 func (p *Prober) Probe(ctx context.Context, keyFP [32]byte) ([]Result, error) {
 	port := p.Port
@@ -142,7 +145,7 @@ func (p *Prober) Probe(ctx context.Context, keyFP [32]byte) ([]Result, error) {
 			defer wg.Done()
 			defer s.conn.Close()
 			s.send(ctx, keyFP, logf)
-			s.collect(ctx, run, logf)
+			s.collect(ctx, run, keyFP, logf)
 		}(s)
 	}
 	wg.Wait()
@@ -171,6 +174,11 @@ type probeSock struct {
 	broadcast bool // the interface supports broadcast
 	sent      time.Time
 	dests     []probeDest
+	// mc sends the multicast probes through ifi; nil when there are none.
+	mc *ipv4.PacketConn
+	// answered holds the nonces of the probes of this socket that have been
+	// answered so far. Only this socket's goroutine touches it.
+	answered map[[16]byte]bool
 }
 
 // nonces holds this round's probe nonces. Every place a probe is sent to
@@ -413,31 +421,62 @@ func broadcastAddr(addr netip.Addr, bits int) netip.Addr {
 }
 
 func (s *probeSock) send(ctx context.Context, keyFP [32]byte, logf func(string, ...any)) {
-	var mc *ipv4.PacketConn
 	if slices.ContainsFunc(s.dests, func(d probeDest) bool { return d.via == ViaMulticast }) {
 		// A socket bound to an address would otherwise send multicast
 		// through whatever interface the routing table picks. TTL 1 keeps
 		// it in the network it goes out on.
-		mc = ipv4.NewPacketConn(s.conn)
-		if err := mc.SetMulticastInterface(s.ifi); err != nil {
+		s.mc = ipv4.NewPacketConn(s.conn)
+		if err := s.mc.SetMulticastInterface(s.ifi); err != nil {
 			logf("discover: %s: sending multicast through %s: %v; skipped", s.local, s.ifi.Name, err)
-			mc = nil
-		} else if err := mc.SetMulticastTTL(1); err != nil {
+			s.mc = nil
+		} else if err := s.mc.SetMulticastTTL(1); err != nil {
 			logf("discover: %s: multicast TTL: %v", s.local, err)
 		}
 	}
 	s.sent = time.Now()
+	s.answered = map[[16]byte]bool{}
+	s.transmit(ctx, s.dests, keyFP, logf)
+}
+
+// askAgain sends once more every probe of this socket that no announce has
+// echoed. A probe is one datagram, and datagrams are lost: on a Wi-Fi, and
+// measured on no more than a virtual switch between two systems on one
+// machine (spikes.md, the 66th item). A round collects for its whole
+// Timeout anyway, so the second asking costs nothing when the first was
+// answered, since then there is nothing to ask again.
+func (s *probeSock) askAgain(ctx context.Context, keyFP [32]byte, logf func(string, ...any)) {
+	var silent []probeDest
 	for _, d := range s.dests {
+		if !s.answered[d.nonce] {
+			silent = append(silent, d)
+		}
+	}
+	switch len(silent) {
+	case 0:
+		return
+	case len(s.dests):
+		// Nothing on this socket's network answered, as nothing does on
+		// the loopback of a machine that runs no agent: that is what a
+		// network without a device looks like, and not worth a line.
+	default:
+		logf("discover: %s: %d of %d probes not answered; asking again", s.local, len(silent), len(s.dests))
+	}
+	s.transmit(ctx, silent, keyFP, logf)
+}
+
+// transmit sends a probe to each of dests.
+func (s *probeSock) transmit(ctx context.Context, dests []probeDest, keyFP [32]byte, logf func(string, ...any)) {
+	for _, d := range dests {
 		if ctx.Err() != nil {
 			return
 		}
-		if d.via == ViaMulticast && mc == nil {
+		if d.via == ViaMulticast && s.mc == nil {
 			continue
 		}
 		pkt := MarshalProbe(Probe{Nonce: d.nonce, KeyFP: keyFP})
 		var err error
 		if d.via == ViaMulticast {
-			_, err = mc.WriteTo(pkt, nil, udpAddr(d.addr))
+			_, err = s.mc.WriteTo(pkt, nil, udpAddr(d.addr))
 		} else {
 			_, err = s.conn.WriteToUDP(pkt, udpAddr(d.addr))
 		}
@@ -449,17 +488,33 @@ func (s *probeSock) send(ctx context.Context, keyFP [32]byte, logf func(string, 
 	}
 }
 
-func (s *probeSock) collect(ctx context.Context, run *probeRun, logf func(string, ...any)) {
-	_ = s.conn.SetReadDeadline(s.sent.Add(run.timeout))
+// collect reads the announces that come to this socket until Timeout has
+// passed since its probes were sent. Half way through, askAgain.
+func (s *probeSock) collect(ctx context.Context, run *probeRun, keyFP [32]byte, logf func(string, ...any)) {
 	buf := make([]byte, readBuf)
+	end := s.sent.Add(run.timeout)
+	again := s.sent.Add(run.timeout / 2)
 	for {
+		deadline := end
+		if !again.IsZero() {
+			deadline = again
+		}
+		_ = s.conn.SetReadDeadline(deadline)
 		n, from, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			if isTimeout(err) {
-				return
+				if again.IsZero() {
+					return
+				}
+				again = time.Time{}
+				s.askAgain(ctx, keyFP, logf)
+				if ctx.Err() != nil {
+					return
+				}
+				continue
 			}
 			logf("discover: %s: reading announces: %v", s.local, err)
 			if !sleepFor(ctx, 10*time.Millisecond) {
@@ -467,7 +522,9 @@ func (s *probeSock) collect(ctx context.Context, run *probeRun, logf func(string
 			}
 			continue
 		}
-		run.add(buf[:n], from, s)
+		if an, ok := run.add(buf[:n], from, s); ok {
+			s.answered[an.Nonce] = true
+		}
 	}
 }
 
@@ -494,8 +551,10 @@ type probeRun struct {
 
 // add takes one datagram that reached s. Announces that echo no nonce of
 // this round are not replies to it, and are ignored without a log: every
-// socket of every prober on the LAN gets everybody else's.
-func (run *probeRun) add(buf []byte, from *net.UDPAddr, s *probeSock) {
+// socket of every prober on the LAN gets everybody else's. It says whether
+// the datagram was such a reply, and which probe's, for the socket to know
+// what has been answered.
+func (run *probeRun) add(buf []byte, from *net.UDPAddr, s *probeSock) (Announce, bool) {
 	rtt := time.Since(s.sent)
 	an, err := ParseAnnounce(buf)
 	if err != nil {
@@ -504,11 +563,11 @@ func (run *probeRun) add(buf []byte, from *net.UDPAddr, s *probeSock) {
 		if bytes.HasPrefix(buf, []byte(magic)) {
 			run.logf("discover: ignoring announce from %s: %v", from, err)
 		}
-		return
+		return Announce{}, false
 	}
 	aim, ok := run.nonces.byNonce[an.Nonce]
 	if !ok {
-		return
+		return Announce{}, false
 	}
 	// For a probe sent to one address, the device is at that address,
 	// whoever handed the announce back. A proxy that carries the datagram
@@ -528,9 +587,10 @@ func (run *probeRun) add(buf []byte, from *net.UDPAddr, s *probeSock) {
 	defer run.mu.Unlock()
 	if r, ok := run.results[key]; ok {
 		r.RTT = min(r.RTT, rtt)
-		return
+		return an, true
 	}
 	run.results[key] = &Result{Device: an.Device, Source: key.source, Via: aim.via, RTT: rtt}
+	return an, true
 }
 
 func (run *probeRun) sorted() []Result {
