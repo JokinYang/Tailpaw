@@ -177,8 +177,11 @@ type probeSock struct {
 	// mc sends the multicast probes through ifi; nil when there are none.
 	mc *ipv4.PacketConn
 	// answered holds the nonces of the probes of this socket that have been
-	// answered so far. Only this socket's goroutine touches it.
+	// answered so far, and failed the places it could not send to at all,
+	// which asking again would not change. Only this socket's goroutine
+	// touches them.
 	answered map[[16]byte]bool
+	failed   map[netip.AddrPort]bool
 }
 
 // nonces holds this round's probe nonces. Every place a probe is sent to
@@ -434,7 +437,7 @@ func (s *probeSock) send(ctx context.Context, keyFP [32]byte, logf func(string, 
 		}
 	}
 	s.sent = time.Now()
-	s.answered = map[[16]byte]bool{}
+	s.answered, s.failed = map[[16]byte]bool{}, map[netip.AddrPort]bool{}
 	s.transmit(ctx, s.dests, keyFP, logf)
 }
 
@@ -445,13 +448,21 @@ func (s *probeSock) send(ctx context.Context, keyFP [32]byte, logf func(string, 
 // collects for its whole Timeout anyway, so the second asking costs nothing
 // when the first was answered, since then there is nothing to ask again.
 func (s *probeSock) askAgain(ctx context.Context, keyFP [32]byte, logf func(string, ...any)) []probeDest {
+	silent := s.silent()
+	s.transmit(ctx, silent, keyFP, logf)
+	return silent
+}
+
+// silent is what there is to ask again: every probe of this socket that was
+// sent and has not been answered. One that could not be sent at all is left
+// out, since asking again comes to the same thing.
+func (s *probeSock) silent() []probeDest {
 	var silent []probeDest
 	for _, d := range s.dests {
-		if !s.answered[d.nonce] {
+		if !s.answered[d.nonce] && !s.failed[d.addr] {
 			silent = append(silent, d)
 		}
 	}
-	s.transmit(ctx, silent, keyFP, logf)
 	return silent
 }
 
@@ -471,11 +482,18 @@ func (s *probeSock) saidAgain(asked []probeDest, logf func(string, ...any)) {
 	}
 }
 
-// transmit sends a probe to each of dests.
+// transmit sends a probe to each of dests. What could not be sent is
+// remembered as such, and said once for all: a socket bound to one of a
+// machine's addresses often cannot send to an address that belongs to
+// another of its connections (Windows refuses: network unreachable), and a
+// machine with a few virtual adapters has that for most of its probes. A
+// probe that is not sent is not one to ask again; that the others go is
+// why every socket sends each hint.
 func (s *probeSock) transmit(ctx context.Context, dests []probeDest, keyFP [32]byte, logf func(string, ...any)) {
+	unsent, first := 0, error(nil)
 	for _, d := range dests {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if d.via == ViaMulticast && s.mc == nil {
 			continue
@@ -488,10 +506,15 @@ func (s *probeSock) transmit(ctx context.Context, dests []probeDest, keyFP [32]b
 			_, err = s.conn.WriteToUDP(pkt, udpAddr(d.addr))
 		}
 		if err != nil {
-			// A broadcast that goes nowhere, such as without a default
-			// route, is one of the reasons every path has a second one.
-			logf("discover: %s: sending probe to %s: %v", s.local, d.addr, err)
+			unsent++
+			s.failed[d.addr] = true
+			if first == nil {
+				first = err
+			}
 		}
+	}
+	if unsent > 0 {
+		logf("discover: %s: %d of %d probes could not be sent from here; the first would not go: %v", s.local, unsent, len(dests), first)
 	}
 }
 

@@ -779,3 +779,65 @@ func TestProberAsksAgainOnlyTheSilent(t *testing.T) {
 		t.Errorf("the agent that did not answer was asked %d times, want twice", got)
 	}
 }
+
+// TestSilentIsWhatWasSentAndNotAnswered: of a socket's probes, the ones to
+// ask again are those that were sent and got no answer. One that was
+// answered is left alone, and one that could not be sent at all: asking it
+// again comes to the same thing.
+func TestSilentIsWhatWasSentAndNotAnswered(t *testing.T) {
+	answered, refused, waves, lost := [16]byte{1}, [16]byte{2}, [16]byte{3}, [16]byte{4}
+	here := netip.MustParseAddrPort("192.168.1.5:47474")
+	gone := netip.MustParseAddrPort("10.0.0.9:47474")
+	subnet := netip.MustParseAddrPort("192.168.1.255:47474")
+	group := netip.MustParseAddrPort("239.255.47.47:47474")
+	s := &probeSock{
+		dests: []probeDest{
+			{addr: here, via: ViaUnicast, nonce: answered},
+			{addr: gone, via: ViaUnicast, nonce: refused},
+			{addr: subnet, via: ViaBroadcast, nonce: waves},
+			{addr: group, via: ViaMulticast, nonce: lost},
+		},
+		answered: map[[16]byte]bool{answered: true},
+		failed:   map[netip.AddrPort]bool{gone: true},
+	}
+	silent := s.silent()
+	got := make([]netip.AddrPort, len(silent))
+	for i, d := range silent {
+		got[i] = d.addr
+	}
+	if want := []netip.AddrPort{subnet, group}; !slices.Equal(got, want) {
+		t.Errorf("asked again %v, want %v: the two that were sent and not answered", got, want)
+	}
+}
+
+// TestTransmitSaysOnceWhatCouldNotBeSent: a socket that cannot send, as one
+// bound to an address of a machine with several connections often cannot
+// send to addresses that belong to its other ones, says so once, and
+// remembers each place, so that none of them is asked again.
+func TestTransmitSaysOnceWhatCouldNotBeSent(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", loopbackAddr(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close() // nothing goes out of it any more
+	here := netip.MustParseAddr("127.0.0.1")
+	s := &probeSock{conn: conn, local: here, failed: map[netip.AddrPort]bool{}}
+	s.dests = []probeDest{
+		{addr: netip.AddrPortFrom(here, uint16(unusedPort(t))), via: ViaUnicast},
+		{addr: netip.MustParseAddrPort("127.0.0.2:47474"), via: ViaUnicast},
+		{addr: netip.MustParseAddrPort("127.255.255.255:47474"), via: ViaBroadcast},
+	}
+	var logs logLines
+	s.transmit(context.Background(), s.dests, [32]byte{}, logs.logf)
+
+	if len(s.failed) != 3 {
+		t.Errorf("remembered %d places it could not send to, want all 3: %v", len(s.failed), s.failed)
+	}
+	if said := logs.with("could not be sent"); len(said) != 1 || !strings.HasPrefix(said[0], "discover: 127.0.0.1: 3 of 3 probes could not be sent from here; the first would not go: ") {
+		t.Errorf("one line for all of them is wanted; the log says %q", logs.lines)
+	}
+	s.answered = map[[16]byte]bool{}
+	if silent := s.silent(); len(silent) != 0 {
+		t.Errorf("%v would be asked again, want nothing: none of them could be sent", silent)
+	}
+}
