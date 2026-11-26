@@ -48,10 +48,12 @@ func newServer(c *client.Client, opts Options) *server {
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
 	}
-	// Discovery is the discover_devices tool's to do. A connection must not
-	// probe the LAN on its own: every call would then pay for a probe
-	// whenever the registry's knowledge of a device is stale.
-	s.pool = c.Pool(client.ConnectOptions{Paths: opts.Connect.Paths, Offline: opts.Connect.Offline, NoDiscover: true})
+	// A connection looks for the device on the LAN as a command line's
+	// does: in the background when what the registry remembers of its
+	// address is stale, and again when nothing got through and the device
+	// was silent, as it is when its address changed. A device that is where
+	// it was costs no call a probe.
+	s.pool = c.Pool(client.ConnectOptions{Paths: opts.Connect.Paths, Offline: opts.Connect.Offline, NoDiscover: opts.Connect.NoDiscover})
 	return s
 }
 

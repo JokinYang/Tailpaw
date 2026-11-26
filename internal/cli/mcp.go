@@ -31,7 +31,8 @@ func newMCPCmd(st *state) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			srv, err := mcp.New(mcp.Options{
 				DataDir: st.opts.clientDir(), Version: st.opts.Version,
-				Connect: client.ConnectOptions{Paths: st.paths, Offline: st.offline},
+				Connect:      client.ConnectOptions{Paths: st.paths, Offline: st.offline, NoDiscover: st.noDiscover},
+				DiscoverPort: st.opts.DiscoverPort, DiscoverMulticast: st.multicast,
 				// One writer at a time: tools are served from goroutines
 				// of their own, and each connection reports as it goes.
 				Logf: st.stderrLine,

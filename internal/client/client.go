@@ -158,6 +158,11 @@ type Config struct {
 	DiscoverPort int
 	// DiscoverTimeout bounds a LAN discovery. Zero means 1.5 seconds.
 	DiscoverTimeout time.Duration
+	// DiscoverMulticast also sends probes to discover.MulticastGroup. Off
+	// by default: Wi-Fi networks drop multicast more often than they pass
+	// it, and only an agent started with --multicast answers it. It is
+	// for a network where broadcast does not get through.
+	DiscoverMulticast bool
 	// Probe replaces the LAN discovery, for tests that must stay off the
 	// network. Nil uses discover.Prober.
 	Probe func(ctx context.Context, keyFP [32]byte, hints []string) ([]discover.Result, error)

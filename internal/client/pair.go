@@ -56,12 +56,18 @@ func (c *Client) discover(ctx context.Context, hints []string) ([]discover.Resul
 		}
 		return results, nil
 	}
-	p := &discover.Prober{Port: c.cfg.DiscoverPort, Timeout: c.cfg.DiscoverTimeout, Hints: hints, Logf: c.logf}
+	p := newProber(c, hints)
 	results, err := p.Probe(ctx, fp)
 	if err != nil {
 		return nil, failWith(err, ErrUnreachable, "discovering devices: %v", err)
 	}
 	return results, nil
+}
+
+// newProber is the prober a discovery runs with. A variable, so that a
+// test can see what a discovery was asked for.
+var newProber = func(c *Client, hints []string) *discover.Prober {
+	return &discover.Prober{Port: c.cfg.DiscoverPort, Timeout: c.cfg.DiscoverTimeout, Hints: hints, Multicast: c.cfg.DiscoverMulticast, Logf: c.logf}
 }
 
 // Discover looks for devices on the LAN and tells which of them are

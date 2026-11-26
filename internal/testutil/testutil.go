@@ -56,6 +56,11 @@ type Options struct {
 	WANRelay bool
 	// Discovery answers LAN discovery probes, on the loopback interface.
 	Discovery bool
+	// SSHAt is where direct SSH is served, as "host:port", for a device
+	// that stands where another one was: on another address, keeping that
+	// one's port and identity (DataDir). Empty means the loopback
+	// interface and a free port.
+	SSHAt string
 	// DiscoveryPort is the UDP port to answer them on: zero lets the
 	// system pick one. A real client that cannot be told the port, as one
 	// started as its own process, needs the usual one.
@@ -132,8 +137,10 @@ func StartDevice(t *testing.T, opt Options) *Device {
 		SSHPort: -1, DiscoverPort: -1,
 	}
 	if opt.SSH {
-		cfg.SSHBind = "127.0.0.1:0"
-		cfg.SSHPort = 0
+		cfg.SSHBind, cfg.SSHPort = opt.SSHAt, 0
+		if cfg.SSHBind == "" {
+			cfg.SSHBind = "127.0.0.1:0"
+		}
 	}
 	if opt.Relay {
 		cfg.RelayAddr, cfg.STUNAddr = "127.0.0.1:0", "127.0.0.1:0"

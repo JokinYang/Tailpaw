@@ -165,10 +165,11 @@ type state struct {
 	// json makes every command print its result as JSON, for programs.
 	json bool
 	// pathFlags, offline and noDiscover are the route flags as given;
-	// paths is what --path comes to.
+	// paths is what --path comes to. multicast is the --multicast flag.
 	pathFlags  []string
 	offline    bool
 	noDiscover bool
+	multicast  bool
 	paths      []registry.Path
 	// verbose is how many times -v was given: once says how devices are
 	// looked for and reached, twice adds the tunnel's own diagnostics.
@@ -238,6 +239,7 @@ func newRoot(st *state) *cobra.Command {
 		"reach devices only over these routes: lan-direct, tunnel-lan, tunnel-wan (repeatable or comma-separated)")
 	f.BoolVar(&st.offline, "offline", false, "do not use the public relay, for a LAN with no internet access")
 	f.BoolVar(&st.noDiscover, "no-discover", false, "do not probe the LAN for where a device is")
+	f.BoolVar(&st.multicast, "multicast", false, "also send discovery probes to the multicast group 239.255.47.47, for a network where broadcast does not get through; an agent answers them when it runs with --multicast")
 	root.PersistentPreRunE = st.parseRoutes
 	root.SetVersionTemplate("tailpaw {{.Version}} {{.GoVersion}}\n")
 
@@ -382,7 +384,7 @@ func usageErr(format string, args ...any) error {
 // openClient opens the local tool's data.
 func (st *state) openClient(discoverTimeout time.Duration) (*client.Client, error) {
 	return client.Open(client.Config{
-		DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout, DiscoverPort: st.opts.DiscoverPort,
+		DataDir: st.opts.clientDir(), DiscoverTimeout: discoverTimeout, DiscoverPort: st.opts.DiscoverPort, DiscoverMulticast: st.multicast,
 		Probe: st.opts.Probe, Logf: st.logf, Debugf: st.debugf,
 	})
 }

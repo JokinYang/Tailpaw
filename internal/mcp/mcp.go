@@ -38,6 +38,9 @@ type Options struct {
 	// DiscoverPort is the UDP port devices answer discovery probes on, for
 	// the discover_devices tool. Zero means the usual one.
 	DiscoverPort int
+	// DiscoverMulticast also sends probes to the multicast group; see
+	// client.Config.DiscoverMulticast.
+	DiscoverMulticast bool
 	// Logf receives diagnostics: what the client and the tunnel layer say,
 	// and what the server does with forwards. Nil discards them. It must
 	// never write to stdout, which carries the protocol.
@@ -58,7 +61,7 @@ func New(opts Options) (*mcp.Server, error) {
 // start is New with tune applied to the local tool's configuration first.
 // Tests use it to look for devices on other ports than the usual ones.
 func start(opts Options, tune func(*client.Config)) (*mcp.Server, error) {
-	cfg := client.Config{DataDir: opts.DataDir, DiscoverPort: opts.DiscoverPort, Logf: opts.Logf}
+	cfg := client.Config{DataDir: opts.DataDir, DiscoverPort: opts.DiscoverPort, DiscoverMulticast: opts.DiscoverMulticast, Logf: opts.Logf}
 	if tune != nil {
 		tune(&cfg)
 	}
