@@ -46,7 +46,7 @@ Tailpaw 让 AI agent（或人）调试远程设备：跑命令、跟后台任务
 | `internal/registry` | `devices.json`：已配对设备与本地 SSH 密钥 |
 | `internal/pairing` | 配对串 `tailpaw://v1?…` 的编码与解析 |
 | `internal/agent` | 设备端装配：身份、`clients.json`、控制通道、发现应答、日志环、单实例锁 |
-| `internal/agentinstall` | 安装：自启（Windows Run 键 / systemd 用户单元）、服务模式（系统服务、它自己的数据目录）、防火墙规则、`doctor` |
+| `internal/agentinstall` | 安装：自启（Windows Run 键 / systemd 用户单元 / macOS LaunchAgent）、服务模式（系统服务、它自己的数据目录）、防火墙规则、`doctor` |
 | `internal/winsvc` | agent 作为 Windows 服务运行：向服务管理器报到、保持「正在运行」的状态、响应停止请求 |
 | `internal/sshserver` | SSH 服务端：主机密钥、认证决策、会话（exec / 终端 / SFTP / 转发 / 子系统）、审计 |
 | `internal/sftpwire` | SFTP 请求的路径改写：Windows 上把 `C:/x`、`C:\x` 补成服务端认的 `/C:/x`，系统自带的 SFTP 客户端（OpenSSH 9 起的 `scp`）按习惯的写法就能用 |
@@ -114,10 +114,10 @@ Tailpaw 让 AI agent（或人）调试远程设备：跑命令、跟后台任务
 
 服务模式给无人值守的机器用，有三处和登录自启不同：
 
-- **数据目录是服务自己的**，不在某个用户的配置目录里：Windows 上 `C:\ProgramData\tailpaw\agent`，Linux 上 `/var/lib/tailpaw`。服务的命令行（Windows 的 `binPath`、Linux 的 `ExecStart`）总是带上 `--data-dir`。Linux 的系统服务没有 `HOME`，不指明的话 agent 连默认目录都找不到。Windows 上这个目录如果是安装时新建的，访问控制列表只给 SYSTEM 和 Administrators，并且不继承上级的（`ProgramData` 默认让所有用户可读）；Linux 上由 systemd 的 `StateDirectory=` 以 0700 建立、归服务账户所有。
+- **数据目录是服务自己的**，不在某个用户的配置目录里：Windows 上 `C:\ProgramData\tailpaw\agent`，Linux 上 `/var/lib/tailpaw`，macOS 上 `/var/db/tailpaw`。服务的命令行（Windows 的 `binPath`、Linux 的 `ExecStart`）总是带上 `--data-dir`。Linux 的系统服务没有 `HOME`，不指明的话 agent 连默认目录都找不到。Windows 上这个目录如果是安装时新建的，访问控制列表只给 SYSTEM 和 Administrators，并且不继承上级的（`ProgramData` 默认让所有用户可读）；Linux 上由 systemd 的 `StateDirectory=` 以 0700 建立、归服务账户所有，macOS 上由安装器照样建立。
 - **Windows 上 agent 要向服务管理器报到**（`internal/winsvc`）：被服务管理器启动的进程得说自己开始启动、再说自己在运行，并响应停止请求。不报到的进程半分钟后被服务管理器判为启动失败，列表里显示已停止而进程还在跑，`sc stop` 也停不了它。登录自启的 agent 不经过这条路。
 - **「正在运行」说的是实话**：agent 等自己的监听都起来了才说在运行，所以列成正在运行的 Windows 服务就是在服务的；死在第一个监听上的服务不会被报成启动成功，`agent install` 等不到「正在运行」就把安装判为失败。启动过程中也接受停止，启动得太久可以叫停；停止时先说「停止进行中」，等 agent 真的结束才说「已停止」。
-- **Windows 上它没有终端**，报告的东西写进数据目录下的 `agent.log`（带时间戳；超过 4 MiB 时下一次启动把它换成 `agent.log.1`）；起不来的原因也写在这里，服务管理器只记一个退出码。Linux 的服务照常写到标准错误，systemd 收进日志：`sudo journalctl -u tailpaw`。
+- **Windows 上它没有终端**，报告的东西写进数据目录下的 `agent.log`（带时间戳；超过 4 MiB 时下一次启动把它换成 `agent.log.1`）；起不来的原因也写在这里，服务管理器只记一个退出码。Linux 的服务照常写到标准错误，systemd 收进日志：`sudo journalctl -u tailpaw`。macOS 上由 launchd 写进数据目录下的 `agent.log`，不轮转。
 
 因为这个数据目录不是当前账户的默认位置，给它配对、看状态、做体检都要带上 `--data-dir` 和相应的权限；`agent start` 发现已注册服务时会指引用服务管理器去启动。
 

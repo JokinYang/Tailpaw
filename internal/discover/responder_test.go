@@ -144,6 +144,9 @@ func TestResponderHidden(t *testing.T) {
 					sendTo(t, c, p, loopbackAddr(port))
 				}, true},
 				{"a limited broadcast", func(port int, p []byte) {
+					if delivery.noLimited {
+						return // nothing to send, and no answer to come
+					}
 					sendTo(t, c, p, &net.UDPAddr{IP: net.IPv4(255, 255, 255, 255), Port: port})
 				}, mode == ModeOpen && delivery.limited},
 				{"the loopback network's broadcast address", func(port int, p []byte) {
@@ -318,9 +321,10 @@ func TestToUnicast(t *testing.T) {
 }
 
 type loopbackDeliveryResult struct {
-	limited  bool // 255.255.255.255
-	directed bool // 127.255.255.255
-	alias    bool // 127.0.0.2: a loopback address other than the one bound
+	noLimited bool // the system does not send to 255.255.255.255 from loopback: macOS
+	limited   bool // 255.255.255.255
+	directed  bool // 127.255.255.255
+	alias     bool // 127.0.0.2: a loopback address other than the one bound
 }
 
 // loopbackDelivery measures, once, which datagrams sent on loopback reach a
@@ -344,6 +348,9 @@ var loopbackDelivery = sync.OnceValue(func() (d loopbackDeliveryResult) {
 		return
 	}
 	port := recv.LocalAddr().(*net.UDPAddr).Port
+	if _, err := sender.WriteToUDP([]byte("x"), &net.UDPAddr{IP: net.IPv4(255, 255, 255, 255), Port: 9}); err != nil {
+		d.noLimited = true
+	}
 	arrives := func(ip net.IP) bool {
 		if _, err := sender.WriteToUDP([]byte("x"), &net.UDPAddr{IP: ip, Port: port}); err != nil {
 			return false
@@ -420,9 +427,11 @@ func TestReadsReportDestination(t *testing.T) {
 		sendTo(t, sender, []byte("u"), loopbackAddr(port))
 	})
 	delivery := loopbackDelivery()
-	check("limited broadcast", limitedBroadcast, delivery.limited, func() {
-		sendTo(t, sender, []byte("b"), &net.UDPAddr{IP: net.IPv4(255, 255, 255, 255), Port: port})
-	})
+	if !delivery.noLimited {
+		check("limited broadcast", limitedBroadcast, delivery.limited, func() {
+			sendTo(t, sender, []byte("b"), &net.UDPAddr{IP: net.IPv4(255, 255, 255, 255), Port: port})
+		})
+	}
 	check("the loopback network's broadcast address", netip.MustParseAddr("127.255.255.255"), delivery.directed, func() {
 		sendTo(t, sender, []byte("d"), &net.UDPAddr{IP: net.IPv4(127, 255, 255, 255), Port: port})
 	})

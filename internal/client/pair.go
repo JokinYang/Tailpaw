@@ -295,7 +295,9 @@ func (c *Client) PairLAN(ctx context.Context, found Discovered, code, name strin
 	}
 	addr := net.JoinHostPort(found.Source.Addr().String(), strconv.Itoa(found.Device.SSH))
 	rt := route{path: registry.PathLANDirect, addr: addr, lanIP: found.Source.Addr().String()}
-	var dialer net.Dialer
+	// An address nothing is at does not refuse: it says nothing for as long
+	// as the system tries, and the device's next address waits.
+	dialer := net.Dialer{Timeout: budget(rt.path)}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return registry.Device{}, routeFailure(ctx, rt, err)

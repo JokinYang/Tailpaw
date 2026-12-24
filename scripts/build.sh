@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds Tailpaw's release binaries: statically linked, for Windows and
-# Linux on amd64, with every tailscale.com feature Tailpaw does not use
+# Builds Tailpaw's release binaries: without cgo, for Windows and
+# Linux on amd64 and macOS on arm64 and amd64, with every tailscale.com feature Tailpaw does not use
 # left out. The tags are the ones tailcat's own release builds use (its
 # build-tags.txt), which is what keeps the binary at about a tenth of what
 # an untagged build weighs.
@@ -22,7 +22,7 @@ if [ -z "$tags" ]; then
 fi
 mkdir -p "$out"
 
-for target in windows/amd64 linux/amd64; do
+for target in windows/amd64 linux/amd64 darwin/arm64 darwin/amd64; do
 	os="${target%/*}"
 	arch="${target#*/}"
 	name="$out/tailpaw-$os-$arch"

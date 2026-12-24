@@ -54,10 +54,10 @@ func hasOnDevice(t *testing.T, s *client.Session, prog string) bool {
 // size changes under them.
 func TestPtyInteractivePrograms(t *testing.T) {
 	ptyTestEnabled(t)
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS == "windows" {
 		// The programs are Unix ones. Windows terminals are covered by the
 		// interactive-shell tests in packages sshserver and agent.
-		t.Skip("python3 and vim are driven on Linux; Windows terminals are covered elsewhere")
+		t.Skip("python3 and vim are driven on Linux and macOS; Windows terminals are covered elsewhere")
 	}
 	device := everyDevice(t)
 	c := testutil.NewClient(t, device)

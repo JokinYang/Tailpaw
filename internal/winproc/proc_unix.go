@@ -8,8 +8,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type proc struct {
@@ -198,8 +200,31 @@ func (p *proc) wait() (int, error) {
 
 func (p *proc) kill() error {
 	// The negative ID signals the whole process group.
-	if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL); err != nil {
+	if err := killGroup(p.cmd.Process.Pid); err != nil {
 		return p.cmd.Process.Kill()
+	}
+	return nil
+}
+
+// killGroup ends every process of the group.
+//
+// On macOS one signal is not enough. A process that is just being forked
+// joins the group behind the signal's back, and lives on: about one time in
+// twenty for a shell killed as it starts a command. So the group is
+// signalled until nothing in it is left to signal, which macOS reports as an
+// error even while the main process waits to be reaped. Forking takes a
+// moment and its parent is dying, so this ends at once; the bound is for a
+// process that the system does not let go of.
+func killGroup(pgid int) error {
+	err := syscall.Kill(-pgid, syscall.SIGKILL)
+	if err != nil || runtime.GOOS != "darwin" {
+		return err
+	}
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+		if syscall.Kill(-pgid, syscall.SIGKILL) != nil {
+			break
+		}
 	}
 	return nil
 }
@@ -209,7 +234,7 @@ func (p *proc) close() error {
 	// a service the command started and then exited from keeps running in
 	// the group otherwise. After Wait the main process is gone, so this
 	// only reaches such leftovers; before Wait it is a Kill.
-	syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // ESRCH means nothing is left
+	killGroup(p.cmd.Process.Pid) //nolint:errcheck // ESRCH means nothing is left
 	// Take the terminal away under the lock, so that a concurrent Resize
 	// sees it gone rather than the file Close is about to close.
 	p.mu.Lock()

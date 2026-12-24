@@ -349,7 +349,7 @@ func TestInstallPlans(t *testing.T) {
 		h.json("agent", name, "--dry-run", "--data-dir", h.agentDir).into(t, &p)
 		// On Linux a firewall is not the agent's to change: `agent
 		// firewall` says so and plans nothing, with no step at all.
-		noSteps := name == "firewall" && runtime.GOOS != "windows"
+		noSteps := name == "firewall" && runtime.GOOS == "linux"
 		if (len(p.Actions) == 0) != noSteps || p.Error != "" || noSteps && len(p.Notes) == 0 {
 			t.Errorf("agent %s --dry-run = %+v", name, p)
 		}

@@ -125,6 +125,7 @@ func (s *session) installLinux() (Report, error) {
 	if _, err := s.runSystemctl("Start the agent now and at every "+starts, "enable", "--now", unitName); err != nil {
 		return s.rep, err
 	}
+	s.rep.Started = !s.dryRun()
 	if o.Mode == ModeService {
 		s.serviceDataNote()
 	}

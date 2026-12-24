@@ -476,6 +476,9 @@ func serviceStartCommand() string {
 	if runtime.GOOS == "windows" {
 		return "Start-Service " + agentinstall.Name + ", from an administrator window"
 	}
+	if runtime.GOOS == "darwin" {
+		return "sudo launchctl kickstart system/com.tailpaw.agent"
+	}
 	return "sudo systemctl start tailpaw"
 }
 

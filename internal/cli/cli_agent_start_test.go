@@ -25,8 +25,11 @@ func TestAgentStartOnADeviceWithAService(t *testing.T) {
 		t.Errorf("for a person: exit %d, stdout %q, stderr %q", r.exit, r.out, r.errOut)
 	}
 	want := "Start-Service Tailpaw"
-	if runtime.GOOS != "windows" {
+	switch runtime.GOOS {
+	case "linux":
 		want = "sudo systemctl start tailpaw"
+	case "darwin":
+		want = "sudo launchctl kickstart system/com.tailpaw.agent"
 	}
 	if !strings.Contains(r.errOut, "installed as the service Tailpaw") || !strings.Contains(r.errOut, want) {
 		t.Errorf("stderr = %q, want that it is a service and how to start it (%s)", r.errOut, want)

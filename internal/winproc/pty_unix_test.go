@@ -1,4 +1,4 @@
-//go:build linux
+//go:build !windows
 
 package winproc
 
@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -155,6 +157,14 @@ func TestConsole(t *testing.T) {
 	if _, err := io.WriteString(in, "exit 7\n"); err != nil {
 		t.Fatalf("writing console input: %v", err)
 	}
+	// Read meanwhile, as whoever runs a console child has to: on macOS a
+	// session leader does not finish exiting while its terminal holds
+	// output that nobody has read.
+	ended := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, out)
+		ended <- err
+	}()
 	if code, err := waitBounded(t, p, 10*time.Second); err != nil {
 		t.Fatalf("Wait: %v", err)
 	} else if code != 7 {
@@ -162,10 +172,11 @@ func TestConsole(t *testing.T) {
 	}
 	// Nothing holds the terminal any more, the parent included, so its end
 	// is reported now rather than at Close.
-	if _, err := readToEnd(t, out, 5*time.Second); err == nil {
-		t.Errorf("the console did not report its end after the child exited")
-	} else {
+	select {
+	case err := <-ended:
 		t.Logf("the console ended with: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Errorf("the console did not report its end after the child exited")
 	}
 }
 
@@ -204,8 +215,13 @@ func TestConsoleIsATerminal(t *testing.T) {
 // slave side of its terminal and nothing of the master: a descriptor without
 // close-on-exec would reach every process of the tree.
 func TestConsoleChildInheritsOnlyTheTerminal(t *testing.T) {
+	list, slave := "ls -l /proc/self/fd", "/dev/pts/"
+	if runtime.GOOS == "darwin" {
+		// No /proc there. lsof tells the two sides apart by name.
+		list, slave = "lsof -p $$ -a -d 0-255 -Fn", "/dev/ttys"
+	}
 	p, err := Start(Options{
-		Args:    []string{"sh", "-c", "ls -l /proc/self/fd"},
+		Args:    []string{"sh", "-c", list},
 		Console: &ConsoleOptions{},
 	})
 	if err != nil {
@@ -213,11 +229,11 @@ func TestConsoleChildInheritsOnlyTheTerminal(t *testing.T) {
 	}
 	defer p.Close()
 	_, out := console(t, p)
-	got := readUntil(t, out, "/dev/pts/", 10*time.Second)
+	got := readUntil(t, out, slave, 10*time.Second)
+	rest, _ := readToEnd(t, out, 5*time.Second) // before Wait: see TestConsole
 	if code, err := waitBounded(t, p, 10*time.Second); err != nil || code != 0 {
 		t.Fatalf("Wait = %d, %v; want 0, nil", code, err)
 	}
-	rest, _ := readToEnd(t, out, 5*time.Second)
 	got = append(got, rest...)
 	t.Logf("descriptors of the child:\n%s", strings.TrimSpace(string(got)))
 	if bytes.Contains(got, []byte("ptmx")) {
@@ -419,6 +435,11 @@ func TestConsoleCloseWakesReader(t *testing.T) {
 	}
 }
 
+// hungUp reports whether err is what a terminal says once nothing is left on
+// its other side: Close ends the processes first, and takes the terminal
+// away a moment later.
+func hungUp(err error) bool { return errors.Is(err, io.EOF) || errors.Is(err, syscall.EIO) }
+
 // TestConsoleCloseRacesResize runs Resize and both console streams against
 // Close, for the race detector: the terminal is taken away under a lock, and
 // whoever got hold of it just before then finds a closed file, not a
@@ -448,7 +469,7 @@ func TestConsoleCloseRacesResize(t *testing.T) {
 		for {
 			out.SetReadDeadline(time.Now().Add(20 * time.Millisecond)) //nolint:errcheck // a deadline that cannot be set shows in the read
 			if _, err := out.Read(make([]byte, 16)); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-				if !errors.Is(err, os.ErrClosed) {
+				if !errors.Is(err, os.ErrClosed) && !hungUp(err) {
 					t.Errorf("reading against Close: %v", err)
 				}
 				return
@@ -461,7 +482,7 @@ func TestConsoleCloseRacesResize(t *testing.T) {
 			time.Sleep(time.Millisecond)
 			// Nothing is written: an empty write only touches the file.
 			if _, err := in.Write(nil); err != nil {
-				if !errors.Is(err, os.ErrClosed) {
+				if !errors.Is(err, os.ErrClosed) && !hungUp(err) {
 					t.Errorf("writing against Close: %v", err)
 				}
 				return
@@ -531,9 +552,10 @@ func TestConsoleLeftoverEndsOnClose(t *testing.T) {
 			t.Fatalf("leftover %d ended on its own, before Close", pid)
 		}
 		// The leftover holds the terminal, so the output does not end at the
-		// main process's exit either.
+		// main process's exit either. macOS takes a terminal away from
+		// everyone when its session's leader exits, so there it does end.
 		out.SetReadDeadline(time.Now().Add(300 * time.Millisecond)) //nolint:errcheck // a deadline that cannot be set shows in the read
-		if _, err := out.Read(make([]byte, 16)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		if _, err := out.Read(make([]byte, 16)); runtime.GOOS != "darwin" && !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("the console ended at the main process's exit although leftover %d holds it: %v", pid, err)
 		}
 		closeBounded(t, p)

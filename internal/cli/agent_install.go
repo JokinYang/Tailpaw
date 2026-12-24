@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -31,9 +32,19 @@ func (inf *installFlags) register(cmd *cobra.Command, st *state) {
 	inf.dir.register(cmd, st)
 	cmd.Flags().StringVar(&inf.mode, "mode", string(agentinstall.ModeUser), "user: start at login, in your session (no administrator); service: a system service, for an unattended device")
 	cmd.Flags().StringVar(&inf.profile, "firewall-profile", agentinstall.FirewallPrivate, "Windows networks the firewall rules apply to: private,domain (the default) or any")
-	cmd.Flags().StringVar(&inf.serviceUser, "service-user", "", "with --mode service on Linux: the account the agent runs as (default: root)")
+	cmd.Flags().StringVar(&inf.serviceUser, "service-user", "", "with --mode service on Linux and macOS: the account the agent runs as (default: root)")
 	cmd.Flags().IntVar(&inf.sshPort, "ssh-port", agentinstall.DefaultSSHPort, "TCP port for direct SSH on the LAN")
 	cmd.Flags().IntVar(&inf.relayPort, "relay-port", agentinstall.DefaultRelayPort, "TCP and UDP port of the LAN relay")
+}
+
+// dataDir is the data directory these flags mean. A system service has one
+// of its own: the one of whoever installs it is not where it would look,
+// and not where it should keep anything.
+func (inf *installFlags) dataDir(st *state) string {
+	if inf.dir.value == "" && inf.mode == string(agentinstall.ModeService) && st.opts.AgentDir == nil && os.Getenv(homeEnv) == "" {
+		return agentinstall.ServiceDataDir(runtime.GOOS)
+	}
+	return st.dataDir(inf.dir.value)
 }
 
 func (inf *installFlags) options(dataDir string, dryRun bool) agentinstall.Options {
@@ -86,14 +97,15 @@ func newAgentInstallCmd(st *state) *cobra.Command {
 			"no administrator. That is what debugging software with a user interface needs.\n" +
 			"The firewall rules need an administrator on Windows: without one they are skipped,\n" +
 			"and Windows then asks the first time the agent listens on a network. Answer Allow\n" +
-			"access there. Cancelling makes Windows block tailpaw for good, on every network.\n\n" +
+			"access there. Cancelling makes Windows block tailpaw for good, on every network.\n" +
+			"On macOS the same goes for its firewall, when that is on.\n\n" +
 			"With --mode service a system service is registered instead, for a device nobody\n" +
-			"logs in to. It needs an administrator on Windows and root on Linux, and it gets no\n" +
+			"logs in to. It needs an administrator on Windows and root elsewhere, and it gets no\n" +
 			"desktop: a program with a user interface cannot be debugged there.\n\n" +
 			"With --dry-run nothing is changed; the plan is printed instead.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := st.dataDir(inf.dir.value)
+			dir := inf.dataDir(st)
 			in, err := agentinstall.New(inf.options(dir, dryRun), agentinstall.WithDialControl(dialControl))
 			if err != nil {
 				return failCmd(st, err)
@@ -113,7 +125,7 @@ func newAgentInstallCmd(st *state) *cobra.Command {
 			var started bool
 			var startErr error
 			if !dryRun {
-				started, startErr = st.startAfterInstall(cmd, dir)
+				started, startErr = st.startAfterInstall(cmd, dir, rep.Started)
 			}
 			data["agent_running"] = started
 			if startErr != nil {
@@ -149,7 +161,9 @@ func newAgentInstallCmd(st *state) *cobra.Command {
 // startAfterInstall starts the agent once it is installed to start by
 // itself, so that it does not have to wait for the next login, and reports
 // whether it is running now. An agent that runs already is left alone.
-func (st *state) startAfterInstall(cmd *cobra.Command, dataDir string) (bool, error) {
+// managed says the platform's manager is starting it, which leaves only the
+// wait: a second one would compete with it for the data directory.
+func (st *state) startAfterInstall(cmd *cobra.Command, dataDir string, managed bool) (bool, error) {
 	if _, running := agentRunning(cmd.Context(), dataDir); running {
 		return false, nil
 	}
@@ -157,8 +171,10 @@ func (st *state) startAfterInstall(cmd *cobra.Command, dataDir string) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if err := startDetached(exe, dataDir, false); err != nil {
-		return false, err
+	if !managed {
+		if err := startDetached(exe, dataDir, false); err != nil {
+			return false, err
+		}
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
@@ -278,7 +294,7 @@ func newAgentDoctorCmd(st *state) *cobra.Command {
 			"the relay connection, and where the device is on its network. Nothing is changed.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := st.dataDir(inf.dir.value)
+			dir := inf.dataDir(st)
 			findings, err := agentinstall.Doctor(cmd.Context(), inf.options(dir, false), agentinstall.WithDialControl(dialControl))
 			if err != nil {
 				return failCmd(st, err)
@@ -336,10 +352,10 @@ func newAgentFirewallCmd(st *state) *cobra.Command {
 		Long: "Make the firewall rules that let the LAN reach the agent, or remove them with\n" +
 			"--remove. `tailpaw agent install` makes them too; this is for when they are\n" +
 			"missing, such as after Windows asked and was answered Cancel, or for a device\n" +
-			"whose agent is started by hand. On Windows it needs an administrator.",
+			"whose agent is started by hand. On Windows and macOS it needs an administrator.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := st.dataDir(inf.dir.value)
+			dir := inf.dataDir(st)
 			in, err := agentinstall.New(inf.options(dir, dryRun))
 			if err != nil {
 				return failCmd(st, err)

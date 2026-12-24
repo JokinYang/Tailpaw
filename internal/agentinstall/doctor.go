@@ -10,8 +10,11 @@ import (
 
 // doctor runs this platform's checks.
 func (s *session) doctor() ([]Finding, error) {
-	if s.inst.goos == "windows" {
+	switch s.inst.goos {
+	case "windows":
 		return s.doctorWindows()
+	case "darwin":
+		return s.doctorDarwin()
 	}
 	return s.doctorLinux()
 }
@@ -76,11 +79,17 @@ func (s *session) notRunningFinding(evidence string, startsByItself bool) Findin
 		if !startsByItself {
 			return errf("The agent is not running", evidence, s.installCommand()+" with sudo")
 		}
+		if s.inst.goos == "darwin" {
+			return errf("The agent is not running", evidence, "Start it: sudo launchctl kickstart "+s.inst.launchdTarget(ModeService))
+		}
 		return errf("The agent is not running", evidence, "Start it: sudo systemctl start "+unitName)
 	}
 	if !startsByItself {
 		return errf("The agent is not running", evidence,
-			fmt.Sprintf("Start it now: \"%s\" %s. To have it start at login: %s.", o.Exe, strings.Join(quotedArgs(runArgsFor(o, "linux")), " "), s.installCommand()))
+			fmt.Sprintf("Start it now: \"%s\" %s. To have it start at login: %s.", o.Exe, strings.Join(quotedArgs(runArgsFor(o, s.inst.goos)), " "), s.installCommand()))
+	}
+	if s.inst.goos == "darwin" {
+		return errf("The agent is not running", evidence, "Start it: launchctl kickstart "+s.inst.launchdTarget(ModeUser))
 	}
 	return errf("The agent is not running", evidence, "Start it: systemctl --user start "+unitName)
 }
@@ -98,7 +107,7 @@ func (s *session) installCommand() string {
 	cmd := "tailpaw agent install"
 	if o.Mode == ModeService {
 		cmd += " --mode service"
-		if goos == "linux" && o.ServiceUser != "" {
+		if goos != "windows" && o.ServiceUser != "" {
 			cmd += " --service-user " + o.ServiceUser
 		}
 	}

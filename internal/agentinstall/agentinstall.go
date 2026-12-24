@@ -23,12 +23,12 @@ type Mode string
 
 const (
 	// ModeUser starts the agent at login, in the logged-in user's session:
-	// a Run registry value on Windows, a systemd user unit on Linux. It
-	// needs no administrator, and it is what debugging software with a
+	// a Run registry value on Windows, a systemd user unit on Linux, a
+	// LaunchAgent on macOS. It needs no administrator, and it is what debugging software with a
 	// user interface needs.
 	ModeUser Mode = "user"
 	// ModeService registers a system service for unattended machines. It
-	// needs an administrator on Windows and root on Linux.
+	// needs an administrator on Windows and root elsewhere.
 	ModeService Mode = "service"
 )
 
@@ -65,9 +65,9 @@ var (
 	// ErrNotElevated says a step needs an administrator. What it wraps
 	// says which step, and how to run again.
 	ErrNotElevated = errors.New("agentinstall: administrator rights are required")
-	// ErrUnsupportedPlatform is returned on a platform that is neither
-	// Windows nor Linux.
-	ErrUnsupportedPlatform = errors.New("agentinstall: unsupported platform, want Windows or Linux")
+	// ErrUnsupportedPlatform is returned on a platform that is none of
+	// Windows, Linux and macOS.
+	ErrUnsupportedPlatform = errors.New("agentinstall: unsupported platform, want Windows, Linux or macOS")
 )
 
 // Options configure an Installer.
@@ -93,8 +93,8 @@ type Options struct {
 	// to: FirewallPrivate (the default), FirewallAny, or a comma-separated
 	// list of public, private and domain. Other platforms ignore it.
 	FirewallProfile string
-	// ServiceUser is, in service mode on Linux, the account the unit runs
-	// as (its User= line). Empty means root.
+	// ServiceUser is, in service mode on Linux and macOS, the account the
+	// agent runs as. Empty means root.
 	ServiceUser string
 	// DryRun lists everything that would be done without doing any of it.
 	DryRun bool
@@ -124,6 +124,9 @@ type Report struct {
 	// Notes are the warnings and the follow-ups meant for the person at
 	// the keyboard.
 	Notes []string `json:"notes,omitempty"`
+	// Started says the platform's manager was told to start the agent, and
+	// is doing so: nobody else has to.
+	Started bool `json:"-"`
 }
 
 // Failed returns the actions that failed.
@@ -150,7 +153,7 @@ type Status struct {
 	ServiceRunning bool `json:"service_running"`
 	// FirewallRules says nothing known keeps the LAN out: the Tailpaw
 	// rules exist on Windows; on Linux it means no firewall manager is
-	// active.
+	// active; on macOS, that the firewall is off or lets tailpaw in.
 	FirewallRules bool `json:"firewall_rules"`
 	// Exe is the executable the autostart entry or the service starts;
 	// empty when there is none.
@@ -284,13 +287,14 @@ type Installer struct {
 	homeDir  string
 	getenv   func(string) string
 	user     string
+	uid      int // on macOS, whose desktop session the agent runs in
 	dial     DialControl
 	// noControl skips the running agent's control channel.
 	noControl bool
 	fs        fsHooks
 	// makeServiceDir makes the directory the service keeps its data in,
-	// for the service account and administrators alone: the Windows
-	// backends set it, and nothing else has to.
+	// for the service account and administrators alone: the Windows and
+	// macOS backends set it, and nothing else has to.
 	makeServiceDir func(string) error
 }
 
@@ -305,6 +309,7 @@ type installerOptions struct {
 	homeDir   string
 	getenv    func(string) string
 	user      string
+	uid       *int
 	dial      DialControl
 	noControl bool
 	fs        *fsHooks
@@ -330,7 +335,7 @@ func WithElevated(f func() (bool, error)) InstallerOption {
 	return func(o *installerOptions) { o.probes.IsElevated = f }
 }
 
-// WithHomeDir places the Linux user unit under dir instead of the current
+// WithHomeDir places the user's systemd unit or LaunchAgent under dir instead of the current
 // user's home directory.
 func WithHomeDir(dir string) InstallerOption { return func(o *installerOptions) { o.homeDir = dir } }
 
@@ -357,13 +362,14 @@ func withEnv(getenv func(string) string) InstallerOption {
 	return func(o *installerOptions) { o.getenv = getenv }
 }
 func withUser(name string) InstallerOption { return func(o *installerOptions) { o.user = name } }
+func withUID(uid int) InstallerOption      { return func(o *installerOptions) { o.uid = &uid } }
 func withFiles(h fsHooks) InstallerOption  { return func(o *installerOptions) { o.fs = &h } }
 func withMakeServiceDir(f func(string) error) InstallerOption {
 	return func(o *installerOptions) { o.makeServiceDir = f }
 }
 
 // backendsFor holds, per platform, what only a host of that platform can
-// provide natively. The Windows and the Linux file each register theirs.
+// provide natively. Each platform's file registers its own.
 var backendsFor = map[string]func(*Installer){}
 
 // New prepares an Installer. It fails on options it cannot make sense of,
@@ -379,7 +385,7 @@ func New(opts Options, opts2 ...InstallerOption) (*Installer, error) {
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	if goos != "windows" && goos != "linux" {
+	if goos != "windows" && goos != "linux" && goos != "darwin" {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedPlatform, goos)
 	}
 	norm, err := opts.normalize(goos)
@@ -404,6 +410,9 @@ func New(opts Options, opts2 ...InstallerOption) (*Installer, error) {
 		in.services = o.services
 	}
 	in.homeDir, in.getenv, in.user = o.homeDir, o.getenv, o.user
+	if o.uid != nil {
+		in.uid = *o.uid
+	}
 	in.dial, in.noControl = o.dial, o.noControl
 	if o.fs != nil {
 		in.fs = *o.fs
@@ -430,14 +439,14 @@ func New(opts Options, opts2 ...InstallerOption) (*Installer, error) {
 	if in.dial == nil {
 		in.dial = dialAgentControl
 	}
-	if in.goos == "linux" && in.opts.Mode == ModeUser && in.homeDir == "" {
-		// Another host's home directory says nothing about a Linux
-		// user's.
+	if in.goos != "windows" && in.homeDir == "" {
+		// Another host's home directory says nothing about this
+		// platform's user.
 		if in.goos == runtime.GOOS {
 			in.homeDir, _ = os.UserHomeDir()
 		}
-		if in.homeDir == "" {
-			return nil, errors.New("agentinstall: cannot find the home directory for the user unit; give WithHomeDir")
+		if in.homeDir == "" && in.opts.Mode == ModeUser {
+			return nil, errors.New("agentinstall: cannot find the home directory for the user's autostart entry; give WithHomeDir")
 		}
 	}
 	if in.user == "" {
@@ -488,7 +497,7 @@ func (o Options) normalize(goos string) (Options, error) {
 		return o, err
 	}
 	o.FirewallProfile = profile
-	if goos == "linux" && o.Mode == ModeService && o.ServiceUser != "" &&
+	if goos != "windows" && o.Mode == ModeService && o.ServiceUser != "" &&
 		strings.ContainsAny(o.ServiceUser, " \t\r\n#\"'\\") {
 		return o, fmt.Errorf("agentinstall: service user %q: want an account name", o.ServiceUser)
 	}
@@ -590,8 +599,11 @@ func (o Options) coversProfile(category string) bool {
 // just unreachable.
 func (i *Installer) Install(ctx context.Context) (Report, error) {
 	s := i.session(ctx)
-	if i.goos == "windows" {
+	switch i.goos {
+	case "windows":
 		return s.installWindows()
+	case "darwin":
+		return s.installDarwin()
 	}
 	return s.installLinux()
 }
@@ -604,8 +616,11 @@ func (i *Installer) Install(ctx context.Context) (Report, error) {
 func (i *Installer) Uninstall(ctx context.Context) (Report, error) {
 	s := i.session(ctx)
 	s.note("The agent's data in %s is left alone: the device's identity and its enrolled clients stay there.", s.dataDir())
-	if i.goos == "windows" {
+	switch i.goos {
+	case "windows":
 		return s.uninstallWindows()
+	case "darwin":
+		return s.uninstallDarwin()
 	}
 	return s.uninstallLinux()
 }
@@ -614,8 +629,11 @@ func (i *Installer) Uninstall(ctx context.Context) (Report, error) {
 // needs no administrator.
 func (i *Installer) Installed(ctx context.Context) (Status, error) {
 	s := i.session(ctx)
-	if i.goos == "windows" {
+	switch i.goos {
+	case "windows":
 		return s.installedWindows()
+	case "darwin":
+		return s.installedDarwin()
 	}
 	return s.installedLinux()
 }
@@ -627,10 +645,15 @@ func (i *Installer) Installed(ctx context.Context) (Status, error) {
 // Cancel. The report says what was done and, where it needed an
 // administrator and had none, what to do instead. On Linux there are no
 // rules to make: a firewall there is administered as a system, and the
-// report says which manager is active.
+// report says which manager is active. On macOS it is this program's entry
+// in the application firewall.
 func (i *Installer) Firewall(ctx context.Context, remove bool) (Report, error) {
 	s := i.session(ctx)
-	if i.goos != "windows" {
+	switch i.goos {
+	case "darwin":
+		s.firewallDarwin(remove)
+		return s.rep, nil
+	case "linux":
 		s.note("There are no firewall rules to make here: on Linux a firewall is administered as a system, not per program.")
 		s.note("`tailpaw agent doctor` says whether ufw or firewalld is active, and what would let the ports through.")
 		return s.rep, nil
@@ -656,7 +679,7 @@ func (i *Installer) AutostartCommand() string {
 func (i *Installer) runArgs() []string { return runArgsFor(i.opts, i.goos) }
 
 // runArgsFor is what starts the agent after its program's name, in the
-// autostart entry, the service and the systemd unit: agent run, and the
+// autostart entry, the service, the systemd unit and the launchd job: agent run, and the
 // data directory unless it is the agent's default. Told another directory,
 // the agent would start on its default and find neither its identity nor
 // its clients there; and a system service must be told, since its default
@@ -732,7 +755,10 @@ func DefaultDataDir() string {
 // under at all: told nothing, the agent started by the system's unit would
 // have nowhere to keep its identity, and would not start.
 func ServiceDataDir(goos string) string {
-	if goos == "windows" {
+	switch goos {
+	case "darwin":
+		return darwinServiceDataDir
+	case "windows":
 		root := os.Getenv("ProgramData")
 		if root == "" {
 			// Not in this process's environment, as on a machine that
@@ -793,6 +819,12 @@ func (s *session) serviceDataNote() {
 			"tailpaw agent pair --data-dir \"%s\". To start it again: Start-Service %s.", dir, pathFor(goos, dir, agentLogFile), dir, Name)
 		return
 	}
+	if goos == "darwin" {
+		s.note("The service keeps its data in %s, and reports to %s. To pair a client, see its status or stop it: "+
+			"sudo tailpaw agent pair --data-dir %s. To start it again: sudo launchctl kickstart %s.",
+			dir, s.inst.darwinLog(ModeService), dir, s.inst.launchdTarget(ModeService))
+		return
+	}
 	// Linux's agent has no log of its own: what it reports is on its
 	// standard error, which systemd keeps in the journal.
 	s.note("The service keeps its data in %s. To pair a client, see its status or stop it: "+
@@ -802,8 +834,8 @@ func (s *session) serviceDataNote() {
 }
 
 // ServiceRegistered reports whether the agent is registered as a system
-// service on this machine: the Windows service, or on Linux the system
-// unit. It changes nothing and needs no administrator. `tailpaw agent
+// service on this machine: the Windows service, on Linux the system unit,
+// or on macOS the LaunchDaemon. It changes nothing and needs no administrator. `tailpaw agent
 // start` asks, since a service is started through its manager and not as
 // one more process.
 func ServiceRegistered() bool {
@@ -812,6 +844,9 @@ func ServiceRegistered() bool {
 		return serviceRegistered != nil && serviceRegistered()
 	case "linux":
 		_, err := os.Stat(path.Join(systemUnitDir, unitFile))
+		return err == nil
+	case "darwin":
+		_, err := os.Stat(path.Join(systemPlistDir, plistFile))
 		return err == nil
 	}
 	return false

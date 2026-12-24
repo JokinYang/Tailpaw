@@ -1,6 +1,6 @@
 # 使用指南
 
-Tailpaw 是一个静态二进制，拷到哪台机器上就能跑。设备侧是 `tailpaw agent …`，你（或 AI agent）所在的机器上是 `tailpaw <命令>` 和 `tailpaw mcp`。支持 Windows 与 Linux（amd64）。
+Tailpaw 是一个静态二进制，拷到哪台机器上就能跑。设备侧是 `tailpaw agent …`，你（或 AI agent）所在的机器上是 `tailpaw <命令>` 和 `tailpaw mcp`。支持 Windows、Linux（amd64）与 macOS（Apple 芯片与 Intel）。
 
 ## 1. 五分钟上手
 
@@ -133,7 +133,7 @@ $ scp -i ~/.config/tailpaw/id_ed25519 -P 47474 log.txt me@192.168.1.20:/tmp/
 $ ssh -i ~/.config/tailpaw/id_ed25519 -p 47474 -N -L 8080:127.0.0.1:8080 me@192.168.1.20
 ```
 
-- **私钥**在本地数据目录下，叫 `id_ed25519`，是 OpenSSH 格式：Windows 上是 `%APPDATA%\tailpaw\id_ed25519`，Linux 上是 `~/.config/tailpaw/id_ed25519`；设了 `TAILPAW_HOME` 就在它下面。OpenSSH 要求私钥只有你自己能读，放在默认位置时继承来的权限正好如此。
+- **私钥**在本地数据目录下，叫 `id_ed25519`，是 OpenSSH 格式：Windows 上是 `%APPDATA%\tailpaw\id_ed25519`，Linux 上是 `~/.config/tailpaw/id_ed25519`，macOS 上是 `~/Library/Application Support/tailpaw/id_ed25519`；设了 `TAILPAW_HOME` 就在它下面。OpenSSH 要求私钥只有你自己能读，放在默认位置时继承来的权限正好如此。
 - **主机密钥**只认配对时钉住的那一个。把 `ssh-keyscan` 取到的密钥写进一个 `known_hosts` 文件，先确认它的指纹和 `tailpaw info` 显示的一致，再用 `StrictHostKeyChecking=yes` 连；不一致就说明回答的不是那台设备。端口不是 22 时 `ssh-keyscan` 输出的行本来就是 `[主机]:端口 类型 密钥`，原样写进去即可。
 - **用户名**随意：设备认的是钥匙。
 - **端口转发**只能到设备自己的回环地址，和 `tailpaw forward` 一样；别的目标一律被拒，`ssh` 那边看到的是 `open failed: administratively prohibited: tailpaw: only this device's own loopback services can be forwarded to`。所以只绑在设备某个局域网地址上（而不是 `0.0.0.0`）的开发服务器转发不到：让它监听 `0.0.0.0`，或者在同一个局域网里直接连它的局域网地址。`tailpaw info` 的 `forwarding` 一行和 `device_info` 的 `forwarding` 字段说的就是这个。
@@ -146,7 +146,7 @@ $ ssh -i ~/.config/tailpaw/id_ed25519 -p 47474 -N -L 8080:127.0.0.1:8080 me@192.
 - 同时最多 4 个。超了的会话一连上就被结束，退出码 126，stderr 上写着 `too many sessions are running`。命令超过 8 KiB 也是 126；命令在设备上起不来是 127。
 - 不带终端的 `shell` 请求会被拒（`interactive shells are not available yet; run a command instead`）：`ssh -T 设备` 这种不要终端又不给命令的连法不行，要给命令或者要终端。
 - 会话里设置的环境变量，设备原样传给命令。
-- 带命令的会话，在 Windows 设备上交给 PowerShell 时带 `-NoProfile -NonInteractive -ExecutionPolicy Bypass`，并关掉进度条；在 Linux 设备上是非登录的 shell（`$SHELL -c`，没设就是 `/bin/sh`），不读 profile，环境里没有 locale 时设 `LANG=C.UTF-8`。不带命令、只要一个终端的会话才是用户的交互 shell，会加载它的配置，见上面「交互终端」一段。
+- 带命令的会话，在 Windows 设备上交给 PowerShell 时带 `-NoProfile -NonInteractive -ExecutionPolicy Bypass`，并关掉进度条；在 Linux 和 macOS 设备上是非登录的 shell（`$SHELL -c`，没设就是 `/bin/sh`），不读 profile，环境里没有 locale 时设 `LANG=C.UTF-8`。不带命令、只要一个终端的会话才是用户的交互 shell，会加载它的配置，见上面「交互终端」一段。
 
 ## 5. `--json`：给程序与 AI agent
 
@@ -195,15 +195,25 @@ Cursor 在 `.cursor/mcp.json` 里写 `{"mcpServers": {"tailpaw": {"command": "ta
 
 `install`、`uninstall`、`firewall` 都带 `--dry-run`：只打印将要做什么，不改动任何东西。`install` 和 `firewall` 另有 `--ssh-port`、`--relay-port`（Windows 的防火墙规则覆盖的是这两个端口之间的整段，所以前者不能大于后者）和 `--firewall-profile`：默认 `private,domain`，`any` 表示所有网络，也可以给 `public`、`private`、`domain` 的逗号列表。`--mode service` 在 Linux 上还可以用 `--service-user` 指定服务跑在哪个账户下（默认 root）。`doctor` 接受同一组旗标（`--mode`、`--firewall-profile`、两个端口、`--data-dir`），按它们来判断，它给出的安装命令也原样带上这些设置。
 
-**关于安装**。默认的 `user` 模式不需要管理员：Windows 写当前用户的 Run 键，Linux 写 systemd 用户单元。`--mode service` 注册系统服务（需要管理员/root），Windows 上以 SYSTEM、Linux 上以 root 的身份运行，在会话 0 / 没有桌面，调不了有界面的程序。Windows 的防火墙规则需要管理员；没有管理员时它们被跳过，Windows 会在 agent 第一次监听时弹出「允许访问」——**点「允许」**。点「取消」会让 Windows 生成阻止规则，之后局域网完全连不上，`doctor` 能认出来。
+**关于安装**。默认的 `user` 模式不需要管理员：Windows 写当前用户的 Run 键，Linux 写 systemd 用户单元，macOS 写 LaunchAgent。`--mode service` 注册系统服务（需要管理员/root），Windows 上以 SYSTEM、Linux 和 macOS 上以 root 的身份运行，在会话 0 / 没有桌面，调不了有界面的程序。Windows 的防火墙规则需要管理员；没有管理员时它们被跳过，Windows 会在 agent 第一次监听时弹出「允许访问」——**点「允许」**。点「取消」会让 Windows 生成阻止规则，之后局域网完全连不上，`doctor` 能认出来。
 
-**服务模式的数据在别处**。服务跑在它自己的账户下，数据不放在你这个账户的目录里：Windows 上是 `C:\ProgramData\tailpaw\agent`，Linux 上是 `/var/lib/tailpaw`（都可以用 `--data-dir` 改）。要给这样一台设备配对、看它的状态或停掉它，得指明这个目录，并且带上相应的权限——管理员窗口里的 `tailpaw agent pair --data-dir "C:\ProgramData\tailpaw\agent"`，或者 `sudo tailpaw agent pair --data-dir /var/lib/tailpaw`；`doctor` 同理（`tailpaw agent doctor --mode service`），否则它只能说服务在运行，问不到 agent 本身。Windows 的服务没有终端，它报告的东西写在数据目录下的 `agent.log` 里；Linux 的服务照常写到标准错误，在日志里看（`sudo journalctl -u tailpaw`）。Windows 的服务被列成「正在运行」时，agent 的监听已经都起来了；起不来的话它很快就显示「已停止」，`install` 把这次安装判为失败，原因在 `agent.log` 里。启动和停止服务走系统的服务管理器：`Start-Service Tailpaw` / `Stop-Service Tailpaw`，`sudo systemctl start tailpaw` / `sudo systemctl stop tailpaw`；`tailpaw agent start` 碰到装成了服务的设备会提醒你这一点，而不是再起一个进程。Windows 上这个目录如果是安装时新建的，只有 SYSTEM 和管理员能读（`ProgramData` 默认让所有用户可读，安装时把它收紧了）。
+**服务模式的数据在别处**。服务跑在它自己的账户下，数据不放在你这个账户的目录里：Windows 上是 `C:\ProgramData\tailpaw\agent`，Linux 上是 `/var/lib/tailpaw`，macOS 上是 `/var/db/tailpaw`（都可以用 `--data-dir` 改）。要给这样一台设备配对、看它的状态或停掉它，得指明这个目录，并且带上相应的权限——管理员窗口里的 `tailpaw agent pair --data-dir "C:\ProgramData\tailpaw\agent"`，或者 `sudo tailpaw agent pair --data-dir /var/lib/tailpaw`；`doctor` 同理（`tailpaw agent doctor --mode service`），否则它只能说服务在运行，问不到 agent 本身。Windows 的服务没有终端，它报告的东西写在数据目录下的 `agent.log` 里；Linux 的服务照常写到标准错误，在日志里看（`sudo journalctl -u tailpaw`）。Windows 的服务被列成「正在运行」时，agent 的监听已经都起来了；起不来的话它很快就显示「已停止」，`install` 把这次安装判为失败，原因在 `agent.log` 里。启动和停止服务走系统的服务管理器：`Start-Service Tailpaw` / `Stop-Service Tailpaw`，`sudo systemctl start tailpaw` / `sudo systemctl stop tailpaw`；`tailpaw agent start` 碰到装成了服务的设备会提醒你这一点，而不是再起一个进程。Windows 上这个目录如果是安装时新建的，只有 SYSTEM 和管理员能读（`ProgramData` 默认让所有用户可读，安装时把它收紧了）。
 
 **崩溃之后**。Linux 的单元写了 `Restart=on-failure`：agent 自己退出（不是被 `systemctl stop` 停掉的）3 秒后被重新拉起，两种模式都是。Windows 上没有这样的设置：登录自启的 agent 只在登录时启动，系统服务崩了也停在原地，要到下一次开机或者手动 `Start-Service Tailpaw`。要让它失败后自己起来，在管理员窗口里设一次：`sc.exe failure Tailpaw reset= 86400 actions= restart/5000/restart/5000/restart/5000`（安装器不替你设；删除服务时这个设置一并消失）。两种系统上，起不来的 agent 为什么起不来，Linux 看 `journalctl`，Windows 的服务看数据目录下的 `agent.log`。
 
 `install` 装完不等你下次登录：agent 没在跑就把它启动起来，已经在跑的不动；`--json` 的结果里 `agent_running` 说它现在是否在跑，启动失败时另有 `start_error`。
 
 Linux 上用户模式的单元随你登录而启动，也**随你登出而停止**，除非给这个用户开了 linger（`sudo loginctl enable-linger <用户>`，需要 root）；`install` 和 `doctor` 都会提醒。以 root 身份跑用户模式的 `install` 会被拒绝（`--dry-run` 除外）：用户单元要装给登录桌面的那个账户，请用那个账户来跑，或者改用 service 模式。`agent firewall` 在 Linux 上不改任何东西，只说明当前是 ufw 还是 firewalld 在管、该放行哪两个端口；`doctor` 也只认这两个，不检查手写的 iptables 或 nftables 规则。
+
+**macOS**。安装的是一个 launchd 任务，标签 `com.tailpaw.agent`：
+
+- 用户模式写 `~/Library/LaunchAgents/com.tailpaw.agent.plist`，在你登录桌面时运行，登出即停；agent 报告的东西在 `~/Library/Logs/tailpaw-agent.log`。请不要加 `sudo`。只经 SSH 登录、没人登录桌面时也能装，下次登录桌面时生效。
+- 服务模式写 `/Library/LaunchDaemons/com.tailpaw.agent.plist`，开机即运行，日志是 `/var/db/tailpaw/agent.log`。手动启动：`sudo launchctl kickstart system/com.tailpaw.agent`。
+- agent 崩溃后由 launchd 重新拉起（约 10 秒）；`tailpaw agent stop` 停掉的不会。重复 `install` 不打断正在运行的 agent，除非安装的内容变了。
+- `uninstall` 两种模式都会清理；系统服务那一份需要 `sudo tailpaw agent uninstall`。
+- 防火墙默认是关的。开着的时候，放行 tailpaw 需要管理员：`sudo tailpaw agent firewall`。`doctor` 会说明它是否挡着。
+- 发布件没有经过 Apple 公证。从浏览器下载的会被系统拦下，确认来源之后用 `xattr -d com.apple.quarantine <文件>` 解除。
+- Mac 睡眠时连不上；无人值守的机器请在系统设置里关掉自动睡眠。访问「桌面」「文稿」等受保护的目录时，macOS 可能要求授权。
 
 `doctor` 的退出码：文本输出下只要有一条 `error` 级的发现就以 1 退出；`--json` 下恒为 0，`data.worst` 是最严重的级别。
 
@@ -223,7 +233,7 @@ Linux 上用户模式的单元随你登录而启动，也**随你登出而停止
 
 后四个只给测试和测量用，程序本身只认 `TAILPAW_HOME`。
 
-默认位置：Windows `%APPDATA%\tailpaw\agent\` 与 `%APPDATA%\tailpaw\`；Linux `~/.config/tailpaw/agent/` 与 `~/.config/tailpaw/`。以系统服务运行时 agent 的数据不在这里：Windows 上是 `C:\ProgramData\tailpaw\agent\`，Linux 上是 `/var/lib/tailpaw/`（见上面「服务模式的数据在别处」）。设备侧的数据是身份所在，删掉它等于恢复出厂——所有客户端都要重新配对。
+默认位置：Windows `%APPDATA%\tailpaw\agent\` 与 `%APPDATA%\tailpaw\`；Linux `~/.config/tailpaw/agent/` 与 `~/.config/tailpaw/`；macOS `~/Library/Application Support/tailpaw/agent/` 与 `~/Library/Application Support/tailpaw/`。以系统服务运行时 agent 的数据不在这里：Windows 上是 `C:\ProgramData\tailpaw\agent\`，Linux 上是 `/var/lib/tailpaw/`，macOS 上是 `/var/db/tailpaw/`（见上面「服务模式的数据在别处」）。设备侧的数据是身份所在，删掉它等于恢复出厂——所有客户端都要重新配对。
 
 ## 9. 排错
 
@@ -242,12 +252,12 @@ Linux 上用户模式的单元随你登录而启动，也**随你登出而停止
 ## 10. 构建
 
 ```console
-$ scripts/build.sh v0.1.0        # bin/tailpaw-windows-amd64.exe 与 bin/tailpaw-linux-amd64
+$ scripts/build.sh v0.1.0        # bin/ 下的 tailpaw-windows-amd64.exe、tailpaw-linux-amd64、tailpaw-darwin-arm64、tailpaw-darwin-amd64
 $ go test ./...               # 常规测试；需要真实终端时加 TAILPAW_TEST_PTY=1
 $ scripts/smoke.sh bin/tailpaw-linux-amd64 --mcp     # 对发布件做一遍冒烟（见下）
 ```
 
-`scripts/smoke.sh <发布件> [--mcp]` 在 Linux 上跑过；macOS 上没验证过（脚本用到 `setsid`，macOS 默认没有）。它用来在一台什么都没装的机器上检查发布件：在临时目录里起一台只监听回环地址的设备，与之配对，再把日常命令逐项检查一遍，每项打印 `PASS` 或 `FAIL`；带 `--mcp` 且机器上有 `python3` 时，把 MCP 工具也各跑一遍。它自己把 `TAILPAW_HOME` 指到临时目录，不碰你的数据目录，结束时把设备和目录都清掉。
+`scripts/smoke.sh <发布件> [--mcp]` 在 Linux 和 macOS（Apple 芯片）上跑过。它用来在一台什么都没装的机器上检查发布件：在临时目录里起一台只监听回环地址的设备，与之配对，再把日常命令逐项检查一遍，每项打印 `PASS` 或 `FAIL`；带 `--mcp` 且机器上有 `python3` 时，把 MCP 工具也各跑一遍。它自己把 `TAILPAW_HOME` 指到临时目录，不碰你的数据目录，结束时把设备和目录都清掉。
 
 MCP 这一遍（`scripts/mcp-smoke.py`，也可以单独对一个配对好的设备跑）在**设备**上写文件时只用它自己的 `tailpaw-mcp-smoke/` 目录，并且只删自己知道名字的文件，所以在一台设备上连着跑也不会撞上一次留下的东西；`--remote` 指的是这个目录的父目录，盘符根目录会被拒绝。设备上没有 python 或 vi 的那几段打印 `SKIP`，不算失败。在终端里启动的解释器和编辑器拿到一个临时的主目录、不带会话状态，不往设备用户自己的历史里写。这台机器上已经有 agent 在跑时，冒烟用的设备会因为发现端口被占着起不来，脚本会把原因直接说出来。
 
