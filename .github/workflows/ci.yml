@@ -24,6 +24,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check formatting
+        shell: bash # PowerShell, the default on Windows, cannot parse this
         run: test -z "$(gofmt -l cmd internal)" || (gofmt -d cmd internal; exit 1)
       - name: Vet
         run: go vet ./...
