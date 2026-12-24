@@ -574,6 +574,7 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 			// session that was already on its way is closed, not left open.
 			go drainOutcomes(outcomes, len(routes)-failed)
 		}
+		c.reached(d, o.route, o.s)
 		return o.s, attempts, nil
 	}
 	if failed := len(attempts); failed == len(routes) && ctx.Err() != nil {
@@ -581,6 +582,13 @@ func (c *Client) race(ctx context.Context, d registry.Device, routes []route) (*
 		return nil, attempts, AsError(ctx.Err())
 	}
 	return nil, attempts, best
+}
+
+// reached records the route a device was reached over. It is for the one
+// whose session the caller gets: another may get through while the race is
+// being decided, and is not the route that worked.
+func (c *Client) reached(d registry.Device, rt route, s *Session) {
+	_ = c.reg.Touch(d.Name, registry.Update{Path: rt.path, RTT: s.rtt, LANIP: rt.lanIP}) //nolint:errcheck // the registry is a cache
 }
 
 // drainOutcomes takes the outcomes of the routes that are still running,
@@ -683,6 +691,7 @@ func telling(err error) int {
 
 // connectOne opens one route: a connection, the SSH handshake, the tailpaw
 // subsystem and a ping. A session that comes back has proved all of that.
+// The caller that keeps it calls reached.
 func (c *Client) connectOne(ctx context.Context, d registry.Device, rt route) (*Session, error) {
 	started := time.Now()
 	if rt.relay != "" {
@@ -717,7 +726,6 @@ func (c *Client) connectOne(ctx context.Context, d registry.Device, rt route) (*
 		return nil, err
 	}
 	s.tunnel, s.rtt = tc, time.Since(started)
-	_ = c.reg.Touch(d.Name, registry.Update{Path: rt.path, RTT: s.rtt, LANIP: rt.lanIP}) //nolint:errcheck // the registry is a cache
 	c.logf("client: %s reached over %s in %v", d.Name, rt.path, s.rtt.Round(time.Millisecond))
 	// What the device says about itself keeps the registry current: where
 	// it is on its LAN, what relay it embeds, and its public address once

@@ -153,7 +153,15 @@ func TestUnreachable(t *testing.T) {
 	ask(t, cs, "device_info", nil).into(t, new(protocol.DeviceInfo))
 
 	b.device.Agent.Close()
-	e := ask(t, cs, "exec", map[string]any{"command": "echo hi", "shell": shell()}).failure(t, client.ErrUnreachable)
+	gone := func() *client.Error {
+		return ask(t, cs, "exec", map[string]any{"command": "echo hi", "shell": shell()}).failure(t, client.ErrUnreachable)
+	}
+	e := gone()
+	if strings.Contains(e.Hint, "not known whether") {
+		// The call was on the open session before that had noticed its end.
+		// The next one connects again, and finds nobody.
+		e = gone()
+	}
 	if !e.Retryable || e.Hint == "" {
 		t.Errorf("a device that is gone = %+v", e)
 	}

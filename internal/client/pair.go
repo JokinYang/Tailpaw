@@ -373,11 +373,12 @@ func (c *Client) PairLAN(ctx context.Context, found Discovered, code, name strin
 		return d, failWith(err, ErrInvalid, "saving the device: %v", err)
 	}
 	// Prove the enrollment with the key, as every later connection will.
-	s, err := c.connectOne(ctx, d, route{path: registry.PathLANDirect, addr: addr, lanIP: found.Source.Addr().String()})
+	s, err := c.connectOne(ctx, d, rt)
 	if err != nil {
 		return d, err
 	}
 	defer s.Close()
+	c.reached(d, rt, s)
 	info, err := s.Info(ctx)
 	if err != nil {
 		return d, err
