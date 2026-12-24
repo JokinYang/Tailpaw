@@ -198,7 +198,10 @@ func TestPtyMethodsAreTasks(t *testing.T) {
 func tickerCommand() string {
 	return cmd(
 		`powershell -NoProfile -Command "while($true){ Write-Output tick; Start-Sleep -Milliseconds 250 }"`,
-		`while true; do echo tick; sleep 0.25; done`)
+		// In a subshell, which is a job of its own and ends on the
+		// interrupt. The interactive shell does not: one that comes between
+		// two sleeps is lost on it, and its loop goes on.
+		`(while true; do echo tick; sleep 0.25; done)`)
 }
 
 // sizeCommand says the size of the terminal it runs on, as COLUMNSxROWS,

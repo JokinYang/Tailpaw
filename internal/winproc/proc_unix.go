@@ -122,6 +122,8 @@ func start(o Options) (*proc, error) {
 func (p *proc) pid() int { return p.cmd.Process.Pid }
 
 func (p *proc) stdin() io.WriteCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.in == nil {
 		return nil
 	}
@@ -129,6 +131,8 @@ func (p *proc) stdin() io.WriteCloser {
 }
 
 func (p *proc) stdout() io.ReadCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.out == nil {
 		return nil
 	}
@@ -136,6 +140,8 @@ func (p *proc) stdout() io.ReadCloser {
 }
 
 func (p *proc) stderr() io.ReadCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.errS == nil {
 		return nil
 	}
@@ -248,12 +254,17 @@ func (p *proc) close() error {
 	}
 	// The pipes' child ends went at Start, as soon as the child had its
 	// own copies; these, the parent's ends, are what is left to close.
-	for _, c := range []interface{ Close() error }{p.in, p.out, p.errS} {
-		if c != nil {
-			c.Close()
+	// They are taken away under the lock too: a request may be asking for
+	// one as the task ends.
+	p.mu.Lock()
+	ends := []io.Closer{p.in, p.out, p.errS}
+	p.in, p.out, p.errS = nil, nil, nil
+	p.mu.Unlock()
+	for _, f := range ends {
+		if f != nil {
+			f.Close() //nolint:errcheck // nothing is left to report a failed close to
 		}
 	}
-	p.in, p.out, p.errS = nil, nil, nil
 	return nil
 }
 
