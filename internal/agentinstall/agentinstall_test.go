@@ -39,14 +39,14 @@ func TestNewRejectsWhatItCannotMakeSenseOf(t *testing.T) {
 }
 
 func TestNewRefusesPlatformsItCannotInstallOn(t *testing.T) {
-	_, err := New(Options{Exe: "/Applications/Tailpaw"}, withGOOS("darwin"))
+	_, err := New(Options{Exe: "/opt/tailpaw"}, withGOOS("freebsd"))
 	if !errors.Is(err, ErrUnsupportedPlatform) {
 		t.Fatalf("New() error = %v, want ErrUnsupportedPlatform", err)
 	}
 }
 
 func TestNewFillsTheDefaults(t *testing.T) {
-	for goos, exe := range map[string]string{"windows": winTestExe, "linux": linTestExe} {
+	for goos, exe := range map[string]string{"windows": winTestExe, "linux": linTestExe, "darwin": macTestExe} {
 		in, _ := newInstaller(t, goos, Options{Exe: exe})
 		o := in.opts
 		if o.Mode != ModeUser || o.SSHPort != 47474 || o.RelayPort != 47475 || o.FirewallProfile != "private,domain" || o.Exe != exe {
@@ -55,7 +55,7 @@ func TestNewFillsTheDefaults(t *testing.T) {
 		if o.ports() != "47474-47475" {
 			t.Errorf("%s: ports = %q", goos, o.ports())
 		}
-		if (in.AutostartCommand() == "") != (goos == "linux") {
+		if (in.AutostartCommand() == "") != (goos != "windows") {
 			t.Errorf("%s: AutostartCommand = %q", goos, in.AutostartCommand())
 		}
 	}
@@ -69,7 +69,7 @@ func TestNewFillsTheDefaults(t *testing.T) {
 }
 
 func TestNewResolvesTheRunningExecutable(t *testing.T) {
-	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("only the platforms with backends")
 	}
 	in, err := New(Options{})

@@ -80,6 +80,8 @@ func (p *proc) conpty() *conPTY {
 func (p *proc) pid() int { return p.id }
 
 func (p *proc) stdin() io.WriteCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.in == nil {
 		return nil
 	}
@@ -87,6 +89,8 @@ func (p *proc) stdin() io.WriteCloser {
 }
 
 func (p *proc) stdout() io.ReadCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.out == nil {
 		return nil
 	}
@@ -94,6 +98,8 @@ func (p *proc) stdout() io.ReadCloser {
 }
 
 func (p *proc) stderr() io.ReadCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.errS == nil {
 		return nil
 	}
@@ -379,12 +385,15 @@ func (p *proc) close() error {
 		}
 		windows.CloseHandle(h)
 	}
-	for _, f := range []*os.File{p.in, p.out, p.errS} {
+	p.mu.Lock()
+	ends := []*os.File{p.in, p.out, p.errS}
+	p.in, p.out, p.errS = nil, nil, nil
+	p.mu.Unlock()
+	for _, f := range ends {
 		if f != nil {
 			f.Close()
 		}
 	}
-	p.in, p.out, p.errS = nil, nil, nil
 	return nil
 }
 

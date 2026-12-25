@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package agentinstall
 
@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// nativeReads is the Linux part of TestManualNativeReads.
+// nativeReads is the Linux and macOS part of TestManualNativeReads.
 func nativeReads(t *testing.T) {
 	t.Helper()
 	elevated, err := rootElevated()

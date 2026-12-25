@@ -2,8 +2,11 @@ package client
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
+
+	"tailpaw/internal/protocol"
 )
 
 // keepaliveEvery is how often a pooled session says something to its
@@ -118,13 +121,22 @@ func (p *Pool) Do(ctx context.Context, name string, fn func(*Session) error) err
 		return err
 	}
 	err = fn(s)
-	if err != nil && !s.Alive() {
-		if e := AsError(err); e.Code == ErrRemote {
-			e.Code, e.Retryable = ErrUnreachable, true
-			e.Message = "the connection to the device ended during the call"
-			e.Hint = "it is not known whether the device did the work; check before asking again for something that must not be done twice"
-		}
+	// The call may learn that the connection ended before the session does.
+	cut := errors.Is(err, protocol.ErrClosed)
+	if err != nil && (cut || !s.Alive()) {
 		p.drop(s)
+		if cut {
+			// Nothing can be asked on it anymore, whatever is left of the
+			// connection. Nobody is kept waiting for the rest to close.
+			s.end()
+			go s.Close()
+		}
+		if e := AsError(err); cut || e.Code == ErrRemote {
+			ended := failWith(err, ErrUnreachable, "the connection to the device ended during the call")
+			ended.Detail, ended.Retryable = e.Detail, true
+			ended.Hint = "it is not known whether the device did the work; check before asking again for something that must not be done twice"
+			return ended
+		}
 	}
 	return err
 }

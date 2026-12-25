@@ -54,10 +54,10 @@ func hasOnDevice(t *testing.T, s *client.Session, prog string) bool {
 // size changes under them.
 func TestPtyInteractivePrograms(t *testing.T) {
 	ptyTestEnabled(t)
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS == "windows" {
 		// The programs are Unix ones. Windows terminals are covered by the
 		// interactive-shell tests in packages sshserver and agent.
-		t.Skip("python3 and vim are driven on Linux; Windows terminals are covered elsewhere")
+		t.Skip("python3 and vim are driven on Linux and macOS; Windows terminals are covered elsewhere")
 	}
 	device := everyDevice(t)
 	c := testutil.NewClient(t, device)
@@ -90,7 +90,8 @@ func TestPtyInteractivePrograms(t *testing.T) {
 			// What is typed is answered.
 			s.PtyWrite(ctx, id, []byte("1+1\r")) //nolint:errcheck // asserted by the answer
 			out, _ := readTerminal(t, s, id, at, "2\r\n>>>", 10*time.Second)
-			if !strings.Contains(out, "1+1") {
+			// Python colors what is typed at it since 3.14.
+			if !strings.Contains(string(client.StripANSI([]byte(out))), "1+1") {
 				t.Errorf("the interpreter did not echo what was typed: %q", out)
 			}
 			// The terminal follows a resize, and the program can tell.
@@ -99,6 +100,7 @@ func TestPtyInteractivePrograms(t *testing.T) {
 			}
 			s.PtyWrite(ctx, id, []byte("import shutil; shutil.get_terminal_size()\r")) //nolint:errcheck
 			sized, _ := readTerminal(t, s, id, at, "os.terminal_size", 10*time.Second)
+			sized = string(client.StripANSI([]byte(sized)))
 			if !strings.Contains(sized, "137") || !strings.Contains(sized, "41") {
 				t.Errorf("the interpreter did not see the new size: %q", sized)
 			}

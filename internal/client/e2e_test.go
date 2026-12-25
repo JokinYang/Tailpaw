@@ -499,8 +499,18 @@ func TestPool(t *testing.T) {
 		}
 	}
 
+	// A call that the connection ends under says that it is not known what
+	// became of it, and the next one gets another session.
+	err := pool.Do(ctx, "bench-01", func(s *client.Session) error {
+		s.Close()
+		_, err := s.Info(ctx)
+		return err
+	})
+	if e := client.AsError(err); e == nil || e.Code != client.ErrUnreachable || !e.Retryable || !strings.Contains(e.Hint, "not known whether") {
+		t.Errorf("a call whose connection ended: %+v", e)
+	}
+
 	// A session that ends is replaced by the next call.
-	first.Close()
 	s, err := pool.Session(ctx, "bench-01")
 	if err != nil || s == first || !s.Alive() {
 		t.Fatalf("a replacement session: %v", err)

@@ -2,7 +2,7 @@
 
 让 AI agent（Claude Code、Cursor，或任何支持 MCP 或 shell 的 agent）在远程设备上调试软件：跑命令、跟后台任务、读写文件、转发端口、驱动交互终端。连接走 SSH，可以直连局域网，也可以经 [tailcat](https://github.com/tailscale/tailcat) 隧道——没有广域网的局域网里也能连、也能自动发现设备。
 
-一个静态二进制，两组子命令：`tailpaw agent …` 跑在设备上，其余跑在你或 AI agent 所在的机器上。支持 Windows 与 Linux（amd64）。
+一个静态二进制，两组子命令：`tailpaw agent …` 跑在设备上，其余跑在你或 AI agent 所在的机器上。支持 Windows、Linux（amd64）与 macOS（Apple 芯片与 Intel）。
 
 ## 为什么不用 ssh
 
@@ -57,7 +57,7 @@ $ claude mcp add tailpaw -- tailpaw mcp
 ```console
 $ go test ./...                               # 常规测试
 $ TAILPAW_TEST_PTY=1 go test ./...            # 加上需要真实终端的测试
-$ scripts/build.sh v0.1.0                     # 发布构建：bin/tailpaw-{windows,linux}-amd64
+$ scripts/build.sh v0.1.0                     # 发布构建：bin/tailpaw-{windows,linux}-amd64、bin/tailpaw-darwin-{arm64,amd64}
 ```
 
 需要 Go 1.27.4。首次构建会下载 tailcat 的依赖，约两分钟。

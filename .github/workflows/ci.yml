@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +24,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check formatting
+        shell: bash # PowerShell, the default on Windows, cannot parse this
         run: test -z "$(gofmt -l cmd internal)" || (gofmt -d cmd internal; exit 1)
       - name: Vet
         run: go vet ./...

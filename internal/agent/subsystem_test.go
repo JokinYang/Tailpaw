@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/signal"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -198,7 +201,10 @@ func TestPtyMethodsAreTasks(t *testing.T) {
 func tickerCommand() string {
 	return cmd(
 		`powershell -NoProfile -Command "while($true){ Write-Output tick; Start-Sleep -Milliseconds 250 }"`,
-		`while true; do echo tick; sleep 0.25; done`)
+		// One process, and not a loop of the shell's around sleep: an
+		// interrupt that comes between two sleeps is lost on bash and dash
+		// now and then, in a subshell too, and the loop goes on.
+		`perl -e '$|=1; while(1){ print "tick\n"; select(undef,undef,undef,0.25) }'`)
 }
 
 // sizeCommand says the size of the terminal it runs on, as COLUMNSxROWS,
@@ -216,6 +222,15 @@ func sizeCommand() string {
 // resize, a command typed into the shell runs, and a Ctrl-C reaches what
 // runs.
 func TestTerminalTaskIsInteractive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		// As the command line does before it runs an agent. A process
+		// started in the background of a script ignores the interrupt, and
+		// so would all that it starts: catching it is what gives a program
+		// on the terminal the default back.
+		caught := make(chan os.Signal, 1)
+		signal.Notify(caught, os.Interrupt)
+		defer signal.Stop(caught)
+	}
 	a := startAgent(t, nil)
 	conn, closeConn := dial(t, a, ssh.PublicKeys(enroll(t, a, "laptop")), "alice")
 	defer closeConn()

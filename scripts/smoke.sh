@@ -48,11 +48,15 @@ check() { # check <name> <ok: yes|no> <detail>
 }
 echo "binary: $T ($("$T" version 2>&1))"
 
+# macOS has no setsid; its perl does the same.
+own_session=setsid
+command -v setsid >/dev/null || own_session="perl -MPOSIX -e POSIX::setsid();exec(@ARGV)"
+
 # The agent, on the loopback interface only, with no public relay: nothing
 # here leaves the machine. Discovery answers on its usual port, the one a
 # client started as its own process looks at; the other two are free ports
 # the client learns from the discovery answer.
-setsid "$T" agent run --data-dir "$A" --name smoke-bench --bind 127.0.0.1 \
+$own_session "$T" agent run --data-dir "$A" --name smoke-bench --bind 127.0.0.1 \
 	--ssh-port 0 --relay-port 0 --no-wan >"$home/agent.log" 2>&1 &
 agent_pid=$!
 for _ in $(seq 1 100); do
@@ -114,7 +118,7 @@ check "files: put and get 3,000,000 bytes unchanged" "$(cmp -s "$scratch/big.bin
 out="$("$T" --json --offline exec smoke-bench -- 'head -c 300000 /dev/zero | tr "\0" z' 2>&1)"
 id="$(echo "$out" | sed -n 's/.*"task_id": *"\([^"]*\)".*/\1/p' | head -1)"
 inline="$(echo "$out" | grep -c '"truncated": true')"
-n="$("$T" --offline output smoke-bench "$id" 2>/dev/null | tr -d '\r\n' | wc -c)"
+n="$("$T" --offline output smoke-bench "$id" 2>/dev/null | tr -d '\r\n' | wc -c | tr -d ' ')"
 check "a command's last output is not lost" "$([ "$n" = 300000 ] && [ "$inline" = 1 ] && echo yes || echo no)" "$n of 300000 bytes through output, inlined $inline"
 
 if [ "$mcp" = yes ]; then

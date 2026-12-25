@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # One runner builds both: the binaries are static and do not need a
+      # One runner builds them all: the binaries use no cgo and do not need a
       # toolchain of their own.
       - name: Build
         run: scripts/build.sh "${GITHUB_REF_NAME}" dist

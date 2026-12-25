@@ -153,7 +153,15 @@ func TestUnreachable(t *testing.T) {
 	ask(t, cs, "device_info", nil).into(t, new(protocol.DeviceInfo))
 
 	b.device.Agent.Close()
-	e := ask(t, cs, "exec", map[string]any{"command": "echo hi", "shell": shell()}).failure(t, client.ErrUnreachable)
+	gone := func() *client.Error {
+		return ask(t, cs, "exec", map[string]any{"command": "echo hi", "shell": shell()}).failure(t, client.ErrUnreachable)
+	}
+	e := gone()
+	if strings.Contains(e.Hint, "not known whether") {
+		// The call was on the open session before that had noticed its end.
+		// The next one connects again, and finds nobody.
+		e = gone()
+	}
 	if !e.Retryable || e.Hint == "" {
 		t.Errorf("a device that is gone = %+v", e)
 	}
@@ -197,9 +205,14 @@ func TestShutdown(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "task_output", Arguments: map[string]any{
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "task_output", Arguments: map[string]any{
 			"task_id": off.TaskID, "stream": "stderr", "wait_s": 60,
 		}})
+		if err == nil && res.IsError {
+			// The call was ended and said so before the connection was
+			// closed; which of the two the client sees is a race.
+			err = errors.New("the tool failed")
+		}
 		polled <- err
 	}()
 	time.Sleep(time.Second) // let the poll reach the device
